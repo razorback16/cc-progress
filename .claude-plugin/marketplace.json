@@ -1,0 +1,14 @@
+{
+  "name": "cc-progress",
+  "description": "cc-progress: a live progress dashboard mod for Claude Code.",
+  "owner": {
+    "name": "razorback16"
+  },
+  "plugins": [
+    {
+      "name": "cc-progress",
+      "description": "A live progress dashboard pane for long multi-agent tasks.",
+      "source": "./"
+    }
+  ]
+}

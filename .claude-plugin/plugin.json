@@ -1,0 +1,84 @@
+{
+  "name": "cc-progress",
+  "version": "0.1.0",
+  "description": "A live progress dashboard pane for long multi-agent tasks: elapsed time, ETA, tokens, usage limits, cost, agents and their current work, files changed, running command bars, and a model-written progress view that updates at a set cadence.",
+  "author": {
+    "name": "razorback16"
+  },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "model": {
+      "type": "string",
+      "title": "Tracker model",
+      "description": "The model that writes the progress view at each tick: haiku (cheapest), sonnet (default) or opus.",
+      "required": false,
+      "default": "sonnet",
+      "options": [
+        "haiku",
+        "sonnet",
+        "opus"
+      ]
+    },
+    "cadenceSeconds": {
+      "type": "number",
+      "title": "Tracker cadence (seconds)",
+      "description": "How often the tracker asks the model for a new progress view. Minimum 15. A tick is skipped when nothing changed.",
+      "required": false,
+      "default": 60
+    },
+    "trigger": {
+      "type": "string",
+      "title": "Start trigger",
+      "description": "tool (default): the orchestrator calls start_tracker. auto: the tracker starts at the first Agent call or when the task list has 3 or more items. both: either one.",
+      "required": false,
+      "default": "tool",
+      "options": [
+        "tool",
+        "auto",
+        "both"
+      ]
+    },
+    "paneColumns": {
+      "type": "number",
+      "title": "Pane width (columns)",
+      "description": "The width of the pane in compact mode. The dock limits it to 24..45% of the terminal.",
+      "required": false,
+      "default": 56
+    },
+    "maxCommandRows": {
+      "type": "number",
+      "title": "Command rows",
+      "description": "The maximum number of running commands that the Commands card shows.",
+      "required": false,
+      "default": 3
+    },
+    "progressHint": {
+      "type": "boolean",
+      "title": "Keep progress visible",
+      "description": "Add a prompt section that asks the model to keep command progress output visible (no | tail, progress flags, n/m counters).",
+      "required": false,
+      "default": true
+    },
+    "commandModel": {
+      "type": "string",
+      "title": "Command model",
+      "description": "The model that names each new Bash command, says in a few words what it does, and writes a rule to read its progress: haiku (default, cheapest), sonnet, opus, or off (no calls; rows show the command's first word). Each exact command is asked once; the answers are cached for all projects.",
+      "required": false,
+      "default": "haiku",
+      "options": [
+        "haiku",
+        "sonnet",
+        "opus",
+        "off"
+      ]
+    },
+    "recipeDailyLimit": {
+      "type": "number",
+      "title": "Command model calls a day",
+      "description": "The most command recipe calls a day. 0 (default): by your plan (Max 20x 20000, Max 5x 10000, Team, Enterprise and API key 10000, Pro 1000). A value above 0 is used instead.",
+      "required": false,
+      "default": 0
+    }
+  }
+}
