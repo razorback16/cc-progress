@@ -156,33 +156,6 @@ export function normalizeCommand(cmd: string): string {
   return words.slice(i).join(' ')
 }
 
-/** The words of one pipe stage with leading `VAR=x`, wrappers and `timeout N` removed. */
-const commandWords = (stage: string): string[] => {
-  const words = oneLine(stage).split(' ').filter(w => w.length > 0)
-  let i = 0
-  while (i < words.length) {
-    const w = words[i] as string
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
-      i++
-    } else if (WRAPPERS.has(w)) {
-      i++
-      while (i < words.length && /^-/.test(words[i] as string)) i++
-    } else if (w === 'timeout') {
-      i++
-      while (
-        i < words.length &&
-        (/^-/.test(words[i] as string) || /^\d+(\.\d+)?[smhd]?$/.test(words[i] as string))
-      ) {
-        i++
-      }
-    } else {
-      break
-    }
-  }
-
-  return words.slice(i)
-}
-
 /**
  * `cmd` without the bodies of its here-documents: the lines after a
  * `<<WORD` (or `<<'WORD'`, `<<-WORD`) up to the line that is WORD. The
@@ -382,6 +355,9 @@ const nameWords = (stage: string): string[] => {
 
   return words.slice(i)
 }
+
+/** The words of one simple command with `VAR=x`, wrappers and leading redirections left out. */
+export const commandWordsOf = (stage: string): string[] => dropRedirects(nameWords(stage))
 
 /** A plain word that can join a name (`test`, `build:prod`), not a path, flag or value. */
 const isPlainWord = (w: string | undefined): w is string => w !== undefined && /^[A-Za-z][A-Za-z0-9:_-]*$/.test(w)

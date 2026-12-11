@@ -16,6 +16,7 @@ import {
   runFinalSummary,
   runTrackerTick,
   FINAL_INSTRUCTION,
+  notePhase,
   SCHEMA_PROMPT,
   STALE_CLAIM_MS,
   TICK_MAX_TOKENS,
@@ -35,7 +36,8 @@ const GOOD_GEN: Gen = {
   phase: 'Testing',
   percent: 60,
   etaMinutes: 5,
-  confidence: 'med',
+  confidence: { level: 'medium', reason: 'tests pass, slow pace' },
+  decisions: [],
   widgets: [{ type: 'callout', tone: 'win', text: 'All lint passes' }],
 }
 
@@ -184,10 +186,33 @@ test('costUsd uses the price table', () => {
   expect(SCHEMA_PROMPT).toContain('"summary"')
 })
 
-test('the schema prompt asks for the agents widget whenever a subagent exists', () => {
-  // The pane has no live Agents card: the Team card (this widget) is the agent list.
-  expect(SCHEMA_PROMPT).toContain('the pane has no other list of agents')
-  expect(SCHEMA_PROMPT).toMatch(/any agent other than "main", ALWAYS include one "agents" widget, first/)
+test('the schema prompt has no agents widget: Claude Code shows the subagents', () => {
+  expect(SCHEMA_PROMPT).not.toMatch(/"type": "agents"/)
+  expect(SCHEMA_PROMPT).toContain('Never add a widget that lists the agents or subagents.')
+  expect(SCHEMA_PROMPT).toContain('Claude Code itself shows the subagents and their work.')
+})
+
+test('the schema prompt asks for confidence and decisions', () => {
+  expect(SCHEMA_PROMPT).toContain('"confidence": { "level": "high" | "medium" | "low", "reason": string }')
+  expect(SCHEMA_PROMPT).toContain('"decisions": string[],         // at most 3, each 8 words or fewer')
+  expect(SCHEMA_PROMPT).toMatch(/decisions: choices the agent made WITHOUT asking the person/)
+  expect(SCHEMA_PROMPT).toMatch(/confidence: from the evidence in the snapshot, is the run on track/)
+})
+
+test('notePhase: a new name adds a mark; the same name, Done and Stopped do not; at most 12', () => {
+  let log = notePhase([], 'Exploring', 10)
+  log = notePhase(log, ' exploring ', 20)
+  log = notePhase(log, 'Build', 30)
+  log = notePhase(log, 'Done', 40)
+  log = notePhase(log, '', 50)
+  expect(log).toEqual([
+    { name: 'Exploring', at: 10 },
+    { name: 'Build', at: 30 },
+  ])
+  let long = log
+  for (let i = 0; i < 20; i++) long = notePhase(long, `p${i}`, 100 + i)
+  expect(long).toHaveLength(12)
+  expect(long.at(-1)).toEqual({ name: 'p19', at: 119 })
 })
 
 test('buildSnapshot reads state and the last assistant messages', async () => {
@@ -541,13 +566,15 @@ test('every tracker call sends effort low for haiku, sonnet and opus', async () 
   }
 })
 
-test('SCHEMA_PROMPT: each fact in one place; agents doing at the purpose level, never a command', () => {
+test('SCHEMA_PROMPT: each fact in one place; gen cards never repeat the Outlook facts or commands', () => {
   expect(SCHEMA_PROMPT).toContain('EACH FACT IN ONE PLACE')
-  expect(SCHEMA_PROMPT).toMatch(/"doing" what the agent works on at the purpose level in 8 words or fewer \("Fix the auth token refresh"/)
-  expect(SCHEMA_PROMPT).toContain('NEVER a shell command')
+  expect(SCHEMA_PROMPT).toMatch(/the overall percent, the ETA, the phases with their times, your confidence and decisions, repeated failures, loops and risky actions/)
+  expect(SCHEMA_PROMPT).toContain('Never put a shell command')
   expect(SCHEMA_PROMPT).toContain('the Commands card already shows each command')
   expect(SCHEMA_PROMPT).toMatch(/headline: the ONE line that says the current activity/)
-  expect(SCHEMA_PROMPT).toMatch(/callout: only a risk, win or fact that is NOT already in the headline, the phase, the plan or the checklist/)
+  expect(SCHEMA_PROMPT).toMatch(/callout: only a risk, win or fact that is NOT already in the headline, the phase, the plan, the checklist, your confidence or decisions, or the Outlook alerts/)
+  expect(SCHEMA_PROMPT).toMatch(/checklist: the steps only\. Do not add an overall percent/)
+  expect(SCHEMA_PROMPT).toMatch(/"progress" only for a sub-goal with a measurable fraction \(not the overall percent\)/)
   expect(SCHEMA_PROMPT).toContain('Do NOT add a "kv" of totals')
   expect(SCHEMA_PROMPT).not.toMatch(/"kv" widget with the totals/)
   expect(FINAL_INSTRUCTION).not.toMatch(/with the totals/)

@@ -16,6 +16,7 @@ export type ProgressOptions = {
   cadenceSeconds: number
   trigger: TriggerMode
   paneColumns: number
+  /** The most command lines the Commands card grows to (it always has 3). */
   maxCommandRows: number
   progressHint: boolean
   /** The model that writes each new command's recipe (hooks/recipes.ts). */
@@ -203,16 +204,18 @@ export type Gen = {
   /** 0..100 */
   percent: number
   etaMinutes: number | null
-  confidence: 'low' | 'med' | 'high'
+  /** How sure the model is that the run is on track, and why; null when it gave none. */
+  confidence: Confidence | null
+  /** Choices the agent made without asking the person (max 3, 8 words each). */
+  decisions: string[]
   /** Max 8. */
   widgets: Widget[]
 }
 
-export type AgentsWidget = {
-  type: 'agents'
-  /** `id`: the agent id from the snapshot's AGENTS list, when the model gave it. */
-  items: { id?: string; name: string; doing: string; status: 'running' | 'done' | 'blocked' | 'idle' }[]
-}
+export type ConfidenceLevel = 'high' | 'medium' | 'low'
+
+/** The model's confidence: a level and a reason of 8 words or fewer. */
+export type Confidence = { level: ConfidenceLevel; reason: string }
 export type ChecklistWidget = {
   type: 'checklist'
   title: string
@@ -229,7 +232,6 @@ export type KvWidget = { type: 'kv'; items: { k: string; v: string }[] }
 export type SummaryWidget = { type: 'summary'; done: string[]; next: string[]; text: string }
 
 export type Widget =
-  | AgentsWidget
   | ChecklistWidget
   | ProgressWidget
   | TimelineWidget
@@ -267,6 +269,39 @@ export type GenState = {
   /** True once the final summary landed. */
   isFinal: boolean
   selfCost: SelfCost
+  /** Each phase the model named, with the time its view landed, oldest first (max 12). */
+  phaseLog: PhaseMark[]
+}
+
+/** A phase the model named, and when (epoch ms) the view that named it landed. */
+export type PhaseMark = { name: string; at: number }
+
+// ---------------------------------------------------------------- watch
+
+/** One command that failed again and again with the same exit code (by its normalized key). */
+export type FailStreak = { name: string; exitCode: number | null; count: number; at: number }
+
+/** One action that cannot be undone, from a Bash call. */
+export type RiskyAction = { text: string; at: number }
+
+/**
+ * What the Outlook card's alerts read (key `watch`): failure streaks, Read
+ * calls per file, the command kinds of the run, the last sign of progress,
+ * and the risky actions.
+ */
+export type WatchState = {
+  /** By normalized command: reset when it passes. */
+  fails: Record<string, FailStreak>
+  /** By file path: the times it was read in the last 10 minutes, cleared by an edit. */
+  reads: Record<string, number[]>
+  /** The programs the run's commands used (a new one is progress), max 100. */
+  kinds: string[]
+  /** The last file change, new command kind or finished task; null before one (the run start counts). */
+  progressAt: number | null
+  /** The tool-call count at progressAt. */
+  callsAtProgress: number
+  /** Newest last, max 5. */
+  risky: RiskyAction[]
 }
 
 // ---------------------------------------------------------------- commands
@@ -324,6 +359,8 @@ export type DoneCommand = {
   name: string
   /** What it did, in a few words; '' when not known. */
   what: string
+  /** The command text, to merge back-to-back runs of it; absent in entries from before. */
+  command?: string
   startedAt: number
   endedAt: number
   status: DoneCommandStatus
@@ -347,6 +384,7 @@ declare module 'claude-code' {
       gen: Shaped<GenState>
       commands: Shaped<CommandRow[]>
       recentCommands: Shaped<DoneCommand[]>
+      watch: Shaped<WatchState>
     }
   }
 }

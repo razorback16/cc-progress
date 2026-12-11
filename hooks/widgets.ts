@@ -2,8 +2,8 @@
 // validator that turns any parsed reply into a safe Gen or null.
 
 import type {
-  AgentsWidget,
   ChecklistWidget,
+  Confidence,
   Gen,
   Widget,
   WidgetType,
@@ -12,7 +12,6 @@ import type {
 import { clamp, oneLine, truncate } from './format'
 
 export type {
-  AgentsWidget,
   CalloutWidget,
   ChecklistWidget,
   Gen,
@@ -29,7 +28,6 @@ export const MAX_ITEMS = 8
 export const MAX_TEXT = 120
 
 export const WIDGET_TYPES: readonly WidgetType[] = [
-  'agents',
   'checklist',
   'progress',
   'timeline',
@@ -105,23 +103,31 @@ const strings = (value: unknown): string[] =>
     return t === '' ? null : t
   })
 
-const agentItem = (one: unknown): AgentsWidget['items'][number] | null => {
-  if (!isRecord(one)) {
-    return null
-  }
-  const name = text(one.name)
-  if (name === '') {
+/** The most decisions a view keeps, and the words of each. */
+export const MAX_DECISIONS = 3
+export const MAX_SHORT_WORDS = 8
+
+/** A text cut to its first 8 words (the confidence reason, a decision). */
+const shortText = (value: unknown): string =>
+  text(value)
+    .split(' ')
+    .filter(w => w !== '')
+    .slice(0, MAX_SHORT_WORDS)
+    .join(' ')
+
+/**
+ * The confidence: `{ level, reason }` (a bare level counts; `med` is
+ * medium), or null when there is no known level.
+ */
+const confidence = (value: unknown): Confidence | null => {
+  const raw = isRecord(value) ? value.level : value
+  const word = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  const level = word === 'med' ? 'medium' : word
+  if (level !== 'high' && level !== 'medium' && level !== 'low') {
     return null
   }
 
-  const id = text(one.id)
-
-  return {
-    ...(id === '' ? {} : { id }),
-    name,
-    doing: text(one.doing),
-    status: oneOf(one.status, ['running', 'done', 'blocked', 'idle'] as const, 'idle'),
-  }
+  return { level, reason: isRecord(value) ? shortText(value.reason) : '' }
 }
 
 const checklistItem = (one: unknown): ChecklistWidget['items'][number] | null => {
@@ -150,11 +156,6 @@ export const validateWidget = (raw: unknown): Widget | null => {
     return null
   }
   switch (raw.type) {
-    case 'agents': {
-      const list = items(raw.items, agentItem)
-
-      return list.length === 0 ? null : { type: 'agents', items: list }
-    }
     case 'checklist': {
       const list = items(raw.items, checklistItem)
 
@@ -242,7 +243,12 @@ export const validateGen = (raw: unknown): Gen | null => {
     phase: text(raw.phase),
     percent: percent(raw.percent),
     etaMinutes: eta === null || eta < 0 ? null : eta,
-    confidence: oneOf(raw.confidence, ['low', 'med', 'high'] as const, 'low'),
+    confidence: confidence(raw.confidence),
+    decisions: items(raw.decisions, one => {
+      const t = shortText(one)
+
+      return t === '' ? null : t
+    }).slice(0, MAX_DECISIONS),
     widgets,
   }
 }

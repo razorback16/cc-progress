@@ -7,6 +7,7 @@ import type {
   FileLedger,
   Forecast,
   GenState,
+  PhaseMark,
   SelfCost,
   TaskItem,
   TokenLedger,
@@ -93,12 +94,12 @@ OUTPUT: exactly ONE JSON object, nothing else. No prose, no markdown, no comment
   "phase": string,               // short phase name, e.g. "Exploring", "Implementing", "Testing", "Reviewing", "Done"
   "percent": number,             // 0..100, honest overall completion of the GOAL
   "etaMinutes": number | null,   // minutes until the goal is done; null when you cannot tell
-  "confidence": "low" | "med" | "high",   // confidence in percent and etaMinutes
+  "confidence": { "level": "high" | "medium" | "low", "reason": string },   // is the run on track? reason: 8 words or fewer
+  "decisions": string[],         // at most 3, each 8 words or fewer; [] when none
   "widgets": Widget[]            // at most 8, drawn in your order
 }
 
 type Widget =
-  | { "type": "agents",    "items": { "id": string, "name": string, "doing": string, "status": "running" | "done" | "blocked" | "idle" }[] }
   | { "type": "checklist", "title": string, "items": { "text": string, "state": "done" | "active" | "todo", "percent"?: number }[] }
   | { "type": "progress",  "label": string, "percent": number }
   | { "type": "timeline",  "items": { "at": string, "text": string }[] }
@@ -109,25 +110,47 @@ type Widget =
 LIMITS: at most 8 widgets; at most 8 items in any list; every string at most 120 characters and one line. Longer content is cut, unknown widget types are dropped, and enum values outside the lists above fall back to defaults, so use the exact spellings.
 
 GUIDANCE:
-- EACH FACT IN ONE PLACE: the pane already shows the goal, elapsed time, ETA, cost, context, tokens, files changed and the tool-call count (Session card), every running and finished shell command with its progress and time (Commands card), and each agent's status, elapsed time and tokens (Team card). Never repeat these in a widget, and never say the same thing in two widgets.
+- EACH FACT IN ONE PLACE: the pane already shows the goal, the headline, elapsed time, cost, context, tokens, files changed and the tool-call count (Session card); the overall percent, the ETA, the phases with their times, your confidence and decisions, repeated failures, loops and risky actions such as rm -r or git push (Outlook card); and every running and finished shell command with its progress and time (Commands card). Claude Code itself shows the subagents and their work. Never repeat these in a widget, and never say the same thing in two widgets.
 - headline: the ONE line that says the current activity, in plain words ("Agent 'auth' runs the test suite after fixing 2 failures"), not a restatement of the goal. No widget repeats it.
-- phase: 1 to 3 words. The pane hides it while the checklist shows an active step.
+- phase: 1 to 3 words. Keep the same name while the work stays in that phase: the pane times each phase from when you first name it.
 - percent: be honest. Base it on the task list and the plan when present, else on the evidence in the tool calls and messages. Do not jump back and forth; move it down only when new work is clearly found.
-- etaMinutes: estimate from the elapsed time and the work left. Use "low" confidence early or when the scope is unclear, "high" only when most work is done and the rest is clear.
-- Prefer this set: one "agents" widget, one "checklist" of the main steps (from the task list or plan), and one "callout" for the most important risk ("risk"/"warn") or win ("win").
-- callout: only a risk, win or fact that is NOT already in the headline, the phase, the plan or the checklist. When you have nothing new, leave the callout out.
-- agents: the pane has no other list of agents. When AGENTS lists any agent other than "main", ALWAYS include one "agents" widget, first in the list, in tick mode: one item for each agent (main too while it works; at most 8, the running ones first), "id" the agent's id exactly as AGENTS gives it in "(id …)", "name" its AGENTS name, "doing" what the agent works on at the purpose level in 8 words or fewer ("Fix the auth token refresh", "Count the stripe 2 steps"), "status" from its AGENTS status (running or waiting → "running", completed → "done", failed or killed → "blocked", else "idle").
+- etaMinutes: estimate from the elapsed time and the work left.
+- confidence: from the evidence in the snapshot, is the run on track to reach the goal? "high": the work moves steadily and checks pass; "medium": some doubt (slow progress, an open question, a first failure); "low": stuck, repeated failures, or the goal looks out of reach. "reason": the main evidence in 8 words or fewer ("tests pass, steady pace", "same test fails three times").
+- decisions: choices the agent made WITHOUT asking the person that the person may want to change ("chose SQLite over Postgres", "skipped the flaky e2e test"). Not facts, not progress, nothing another card shows. [] when there are none. Keep earlier decisions while they still hold.
+- Prefer this set: one "checklist" of the main steps (from the task list or plan), and one "callout" for the most important risk ("risk"/"warn") or win ("win").
+- checklist: the steps only. Do not add an overall percent to it: the Outlook card shows the percent and the time of each phase.
+- callout: only a risk, win or fact that is NOT already in the headline, the phase, the plan, the checklist, your confidence or decisions, or the Outlook alerts. When you have nothing new, leave the callout out.
+- Never add a widget that lists the agents or subagents.
 - Use "timeline" for accomplished milestones, newest last, with relative times in "at" ("12m ago", "just now").
-- agents "doing": NEVER a shell command, a command's output, a recipe name or a list of file paths: the Commands card already shows each command. Never repeat the agent's name or the headline.
-- Use "progress" for a sub-goal with a measurable fraction, "kv" for a few key facts that no card shows.
+- Use "progress" only for a sub-goal with a measurable fraction (not the overall percent), "kv" for a few key facts that no card shows.
+- Never put a shell command, a command's output or a recipe name in a widget: the Commands card already shows each command.
 - Continuity: keep the structure and wording of your PREVIOUS OUTPUT stable where nothing changed, so the pane does not flicker. Change only what the new evidence changes.
 - Never invent work that the snapshot does not show.
 
 MODES: the first line of the user message is "MODE: tick" or "MODE: final".
 - tick: the normal progress view, as above.
-- final: the work has stopped. Set "phase" to "Done" (or "Stopped" when the goal is clearly not reached), "percent" to the honest final completion, "etaMinutes" to null. The "headline" is the one-line verdict. The widgets MUST start with one "summary" widget ("done": what was achieved, "next": open follow-ups, "text": "" because the headline is the verdict). Do NOT add a "kv" of totals: the Session card shows elapsed, tokens, cost, files and tool calls, and the Team card shows the agents. A "callout" for a remaining risk is optional.
+- final: the work has stopped. Set "phase" to "Done" (or "Stopped" when the goal is clearly not reached), "percent" to the honest final completion, "etaMinutes" to null. The "headline" is the one-line verdict. The widgets MUST start with one "summary" widget ("done": what was achieved, "next": open follow-ups, "text": "" because the headline is the verdict). Do NOT add a "kv" of totals: the Session card shows elapsed, tokens, cost, files and tool calls. A "callout" for a remaining risk is optional.
 
 Reply with the JSON object only.`
+
+/** The most phases the log keeps. */
+export const MAX_PHASES = 12
+
+/**
+ * The phase log with `phase` added when it is new: a name that differs from
+ * the last one (case and spaces aside). `Done` and `Stopped` end the run and
+ * are not phases. Oldest first, at most 12.
+ */
+export const notePhase = (log: readonly PhaseMark[], phase: string, at: number): PhaseMark[] => {
+  const name = oneLine(phase).trim()
+  const key = name.toLowerCase()
+  const last = log.at(-1)
+  if (name === '' || key === 'done' || key === 'stopped' || last?.name.toLowerCase() === key) {
+    return [...log]
+  }
+
+  return [...log, { name, at }].slice(-MAX_PHASES)
+}
 
 /** The line that opens a final-summary request (see SCHEMA_PROMPT's MODES). */
 export const FINAL_INSTRUCTION =
@@ -366,7 +389,7 @@ export const composeSnapshot = (input: SnapshotInput): Snapshot => {
   if (gen.gen !== null) {
     const g = gen.gen
     const age = gen.genAt !== null ? `, ${relativeTime(gen.genAt, now)}` : ''
-    text.push(`PREVIOUS OUTPUT${age}: headline "${line(g.headline)}" | phase ${line(g.phase, 40)} | ${Math.round(g.percent)}% | eta ${g.etaMinutes === null ? 'null' : `${Math.round(g.etaMinutes)}m`} | confidence ${g.confidence} | widgets ${g.widgets.map(w => w.type).join(', ') || 'none'}`)
+    text.push(`PREVIOUS OUTPUT${age}: headline "${line(g.headline)}" | phase ${line(g.phase, 40)} | ${Math.round(g.percent)}% | eta ${g.etaMinutes === null ? 'null' : `${Math.round(g.etaMinutes)}m`} | confidence ${g.confidence === null ? 'none' : `${g.confidence.level} (${line(g.confidence.reason, 60)})`} | decisions ${g.decisions.length === 0 ? 'none' : g.decisions.map(d => `"${line(d, 60)}"`).join(', ')} | widgets ${g.widgets.map(w => w.type).join(', ') || 'none'}`)
   } else {
     text.push('PREVIOUS OUTPUT: none (first tick)')
   }
@@ -634,6 +657,7 @@ async function runCall($: TrackerDollar, mode: { force: boolean; isFinal: boolea
         ...next,
         gen: good,
         genAt: doneAt,
+        phaseLog: notePhase(g.phaseLog, good.phase, doneAt),
         lastHash: hash,
         lastError: null,
         failHash: null,

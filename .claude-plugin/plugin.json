@@ -1,6 +1,6 @@
 {
   "name": "cc-progress",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A live progress dashboard pane for long multi-agent tasks: elapsed time, ETA, tokens, usage limits, cost, agents and their current work, files changed, running command bars, and a model-written progress view that updates at a set cadence.",
   "author": {
     "name": "razorback16"
@@ -48,10 +48,10 @@
     },
     "maxCommandRows": {
       "type": "number",
-      "title": "Command rows",
-      "description": "The maximum number of running commands that the Commands card shows.",
+      "title": "Command rows (most)",
+      "description": "The most command lines the Commands card grows to. It always has 3, and grows into the rows the other cards leave. 3 to 20.",
       "required": false,
-      "default": 3
+      "default": 10
     },
     "progressHint": {
       "type": "boolean",

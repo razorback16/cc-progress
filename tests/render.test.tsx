@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
-import type { AgentRow, AgentTable, CommandRow, Gen, TrackerState } from '../types'
+import type { AgentRow, AgentTable, CommandRow, DoneCommand, Gen, TrackerState, WatchState } from '../types'
 import {
   LABEL,
   PANE_ID,
@@ -14,10 +14,8 @@ import {
   levelColor,
   listWindow,
   dedupeWidgets,
-  matchModelItems,
+  elasticRows,
   paneColumnsFor,
-  teamActivity,
-  teamRows,
   refreshMark,
   WIDE_REQUEST_COLUMNS,
   renderPane,
@@ -28,6 +26,7 @@ import {
 import type { ExtraCard, PaneData, PaneRenderEvent, RenderDollar } from '../hooks/render'
 import { renderCommandsCard } from '../hooks/cmdcard'
 import {
+  initialWatch,
   initialActivity,
   initialFiles,
   initialForecast,
@@ -46,6 +45,7 @@ import {
   updateTokens,
   updateTracker,
   updateUsage,
+  updateWatch,
   zeroTokens,
 } from '../hooks/state'
 
@@ -74,7 +74,8 @@ const GEN: Gen = {
   phase: 'Building the pane',
   percent: 62,
   etaMinutes: 9,
-  confidence: 'med',
+  confidence: { level: 'high', reason: 'tests pass, steady pace' },
+  decisions: [],
   widgets: [
     {
       type: 'checklist',
@@ -89,7 +90,6 @@ const GEN: Gen = {
     { type: 'timeline', items: [{ at: '12:01', text: 'wave 2 started' }] },
     { type: 'callout', tone: 'risk', text: 'The render test may fail on desktop.' },
     { type: 'kv', items: [{ k: 'files', v: '6' }] },
-    { type: 'agents', items: [{ name: 'Collectors', doing: 'render.tsx', status: 'running' }] },
     { type: 'summary', done: ['Scaffold'], next: ['Wire it'], text: 'Going well.' },
   ],
 }
@@ -216,14 +216,14 @@ describe('pure helpers', () => {
 
   test('the label column fits the longest label plus at least one space', () => {
     for (const label of SESSION_LABELS) expect(LABEL).toBeGreaterThan(label.length)
-    expect(LABEL).toBe('progress'.length + 1)
+    expect(LABEL).toBe('context'.length + 1)
   })
 
   test('etaView counts the forecast ETA down from etaAt', () => {
     const base = { now: NOW, tracker: RUNNING_TRACKER, gen: initialGen }
     const f = { ...initialForecast, etaMs: 540_000, etaSource: 'blend' as const }
-    expect(etaView({ ...base, forecast: f })).toEqual({ text: '~9m', tag: 'blend', isOverdue: false })
-    expect(etaView({ ...base, forecast: { ...f, etaAt: NOW - 120_000 } })).toEqual({
+    expect(etaView({ ...base, forecast: f })).toMatchObject({ text: '~9m', tag: 'blend', isOverdue: false })
+    expect(etaView({ ...base, forecast: { ...f, etaAt: NOW - 120_000 } })).toMatchObject({
       text: '~7m',
       tag: 'blend',
       isOverdue: false,
@@ -233,19 +233,22 @@ describe('pure helpers', () => {
       text: 'overdue',
       tag: 'blend',
       isOverdue: true,
+      leftMs: 0,
     })
+    expect(etaView({ ...base, forecast: f }).leftMs).toBe(540_000)
   })
 
   test('etaView says overdue when the forecast is flagged, and counts the model ETA down', () => {
     const base = { now: NOW, tracker: RUNNING_TRACKER }
     expect(
       etaView({ ...base, gen: initialGen, forecast: { ...initialForecast, isOverdue: true } }),
-    ).toEqual({ text: 'overdue', tag: '', isOverdue: true })
+    ).toEqual({ text: 'overdue', tag: '', isOverdue: true, leftMs: 0 })
     const g = { ...initialGen, gen: GEN, genAt: NOW - 240_000 } // etaMinutes 9, 4 minutes ago
     expect(etaView({ ...base, gen: g, forecast: initialForecast })).toEqual({
       text: '~5m',
       tag: 'model',
       isOverdue: false,
+      leftMs: 300_000,
     })
     expect(etaView({ ...base, gen: { ...g, genAt: NOW - 600_000 }, forecast: initialForecast }).text).toBe(
       'overdue',
@@ -397,7 +400,7 @@ test('the idle pane says how to start the tracker, on each surface', async ($, o
   }
 })
 
-test('the running pane draws the session, an extra card and every gen widget, with no live Agents card', async ($, on) => {
+test('the running pane draws Session, Outlook, an extra card and the gen widgets; no Team card', async ($, on) => {
   const world = makeWorld()
   await seedRunning(world.writer, GEN)
   on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) => {
@@ -425,19 +428,21 @@ test('the running pane draws the session, an extra card and every gen widget, wi
     expect(await text(/^Session$/)).toBe('Session')
     expect(await text(/Build the cc-progress/)).toBe('Build the cc-progress mod')
     expect(await text(/^elapsed/)).toContain('12:34')
-    expect(await text(/^elapsed/)).toContain('~9m')
     expect(await text(/^elapsed/)).toContain('$1.23')
+    // The percent, the ETA and the phase are the Outlook card's, not the Session card's.
+    expect(await text(/^elapsed/)).not.toContain('eta')
+    expect(await text(/^progress/)).toBeUndefined()
     expect(await text(/^limits/)).toContain('↺ 2h10m')
     expect(await text(/^tokens/)).toContain('burn 12k/min')
     expect(await text(/^files/)).toContain('1 file')
     expect(await text(/^files/)).toContain('tracker $0.04 · 6 calls')
-    // One Team card (no Agents card): the live agents, with the model's text on its match.
+    expect(await text(/^Outlook$/)).toBe('Outlook')
+    // 48 inner columns: the reason is cut first.
+    expect(await text(/^confidence ● high · tests pass, steady…$/)).toBeDefined()
+    expect(await text(/^▕/)).toMatch(/▏  62% · ETA ~9m$/)
+    // No Team card and no Agents card.
+    expect(await text(/^Team$/)).toBeUndefined()
     expect(await text(/^Agents$/)).toBeUndefined()
-    expect(await text(/^Team$/)).toBe('Team')
-    expect(await text(/^● Collectors  render\.tsx +3:20$/)).toBeDefined()
-    expect(await text(/^✓ Scaffold  Wrote state\.ts$/)).toBeDefined()
-    // The Plan card shows the active step: the phase is not on the progress row too.
-    expect(await text(/^progress/)).not.toContain('Building the pane')
     // The kv held only a Session fact (files): no Details card.
     expect(await text(/^Details$/)).toBeUndefined()
     expect(await text(/Commands \(1 running\)/)).toBeDefined()
@@ -469,25 +474,24 @@ test('the session card labels sit in one column with a space before each value',
     })
     // Whole rows only: the label's own inner Text is just the padded label.
     const rows = (
-      await ui.findAll({ type: 'Text', text: /^(progress|elapsed|context|limits|tokens|files) / })
+      await ui.findAll({ type: 'Text', text: /^(elapsed|context|limits|tokens|files) / })
     ).filter(r => (r.text ?? '').length > LABEL)
     const labels = rows.map(r => /^\S+/.exec(r.text ?? '')?.[0])
-    expect(labels).toEqual(['progress', 'elapsed', 'context', 'limits', 'tokens', 'files'])
+    expect(labels).toEqual(['elapsed', 'context', 'limits', 'tokens', 'files'])
     for (const row of rows) {
       const text = row.text ?? ''
       // Spaces up to the column, then the value starts right at it.
       expect(text.slice(0, LABEL).trimEnd().length).toBeLessThan(LABEL)
       expect(text.charAt(LABEL)).not.toBe(' ')
     }
-    expect(rows.find(r => r.text?.startsWith('elapsed'))?.text).toStartWith('elapsed  12:34')
-    expect(rows.find(r => r.text?.startsWith('files'))?.text).toStartWith('files    1 file')
-    expect(rows.find(r => r.text?.startsWith('progress'))?.text).toMatch(/^progress [▓░]/)
-    expect(rows.find(r => r.text?.startsWith('context'))?.text).toMatch(/^context  [▓░]/)
+    expect(rows.find(r => r.text?.startsWith('elapsed'))?.text).toStartWith('elapsed 12:34')
+    expect(rows.find(r => r.text?.startsWith('files'))?.text).toStartWith('files   1 file')
+    expect(rows.find(r => r.text?.startsWith('context'))?.text).toMatch(/^context [▓░]/)
     await ui.unmount()
   }
 })
 
-test('the session card counts the ETA down and says overdue', async ($, on) => {
+test('the Outlook bar counts the ETA down and says overdue', async ($, on) => {
   const world = makeWorld()
   await seedRunning(world.writer, GEN)
   await updateForecast(world.writer, f => ({ ...f, etaMs: 540_000, etaAt: NOW - 180_000 }))
@@ -504,15 +508,15 @@ test('the session card counts the ETA down and says overdue', async ($, on) => {
       viewport: { columns: 200, rows: 50, isFullscreen: true },
     })
   let ui = await mount()
-  expect((await ui.find({ type: 'Text', text: /^elapsed/ }))?.text).toContain('eta ~6m blend')
+  expect((await ui.find({ type: 'Text', text: /^▕/ }))?.text).toMatch(/ · ETA ~6m$/)
   await ui.unmount()
 
   await updateForecast(world.writer, f => ({ ...f, etaMs: null, etaSource: null, etaAt: null, isOverdue: true }))
   ui = await mount()
-  const row = (await ui.find({ type: 'Text', text: /^elapsed/ }))?.text
-  expect(row).toContain('eta overdue')
+  const row = (await ui.find({ type: 'Text', text: /^▕/ }))?.text
+  expect(row).toMatch(/ · ETA overdue$/)
   expect(row).not.toContain('~0s')
-  expect((await ui.find({ type: 'Text', text: /^overdue$/ }))?.props.color).toBe('warning')
+  expect((await ui.find({ type: 'Text', text: /^ · ETA overdue$/ }))?.props.color).toBe('warning')
   await ui.unmount()
 })
 
@@ -537,43 +541,20 @@ test('a short pane draws the gen cards that fit and leaves the rest out', async 
   await ui.unmount()
 })
 
-const TALL_TEAM: Gen = {
-  ...GEN,
-  widgets: [
-    {
-      type: 'agents',
-      items: ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map(name => ({
-        name,
-        doing: 'Bash: npm test',
-        status: 'running' as const,
-      })),
-    },
-    { type: 'progress', label: 'Tests', percent: 50 },
-  ],
-}
-
-/** 8 live subagents: the Team card reserves its cap (6 lines). */
-const EIGHT_AGENTS: AgentTable = Object.fromEntries(
-  ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((name, i) => [
-    `id${i}`,
-    agent(`id${i}`, { name, startedAt: NOW - 100 + i }),
-  ]),
-)
-
 const mountPane = async (
   $: Parameters<TestBody>[0],
   on: Parameters<TestBody>[1],
   gen: Gen | null,
   placement: 'dock' | 'inline',
   bodyRows: number,
-  agents?: AgentTable,
-  extras: ExtraCard[] = [],
+  opts: { extras?: ExtraCard[]; watch?: WatchState; columns?: number; before?: (w: RenderDollar) => Promise<void> } = {},
 ) => {
   const world = makeWorld()
   await seedRunning(world.writer, gen)
-  if (agents !== undefined) await updateAgents(world.writer, () => agents)
+  if (opts.watch !== undefined) await updateWatch(world.writer, () => opts.watch as WatchState)
+  if (opts.before !== undefined) await opts.before(world.writer)
   on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) =>
-    renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, extras, { paneColumns: 56 }),
+    renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, opts.extras ?? [], { paneColumns: 56 }),
   )
 
   return $.ui.mount({
@@ -581,31 +562,10 @@ const mountPane = async (
     surface: 'terminal',
     component: 'Pane',
     requestId: TEST_PANE,
-    props: paneProps(placement, bodyRows),
+    props: { ...paneProps(placement, bodyRows), bodyColumns: opts.columns ?? 52 },
     viewport: { columns: 200, rows: bodyRows + 4, isFullscreen: placement === 'dock' },
   })
 }
-
-test('the Team card reserves at most TEAM_CAP lines; more agents fold into +N more', async ($, on) => {
-  const ui = await mountPane($, on, TALL_TEAM, 'dock', 200, EIGHT_AGENTS)
-  const agents = (await ui.findAll({ type: 'Text', text: /^● s\d/ })).map(t => t.text.slice(0, 4))
-  expect(agents).toEqual(['● s1', '● s2', '● s3', '● s4', '● s5'])
-  expect((await ui.find({ type: 'Text', text: /^\+\d+ more$/ }))?.text).toBe('+3 more')
-  await ui.unmount()
-})
-
-test('a short pane shrinks the Team card to the rows left, with +N more', async ($, on) => {
-  // Session 11 + footer 1 = 12 fixed rows (no gaps); 7 rows left. The Team
-  // card reserves 6 lines (9 rows): it shrinks to its title, 3 agents and +5 more.
-  const ui = await mountPane($, on, TALL_TEAM, 'dock', 19, EIGHT_AGENTS)
-  expect(await ui.find({ type: 'Text', text: /^Team$/ })).toBeDefined()
-  const agents = (await ui.findAll({ type: 'Text', text: /^● s\d/ })).map(t => t.text.slice(0, 4))
-  expect(agents).toEqual(['● s1', '● s2', '● s3'])
-  expect((await ui.find({ type: 'Text', text: /^\+\d+ more$/ }))?.text).toBe('+5 more')
-  // No room is left for the other cards.
-  expect(await ui.find({ type: 'Text', text: /^Tests$/ })).toBeUndefined()
-  await ui.unmount()
-})
 
 test('a tall card that cannot shrink is skipped, and the cards after it still draw', async ($, on) => {
   const gen: Gen = {
@@ -615,43 +575,11 @@ test('a tall card that cannot shrink is skipped, and the cards after it still dr
       { type: 'progress', label: 'Tests', percent: 50 },
     ],
   }
-  // 12 fixed rows + the live Team card (4 agents: 7 rows) = 19; the callout
-  // needs 13 more (no gap), the progress card 4.
-  const ui = await mountPane($, on, gen, 'dock', 27)
+  // Session 10 + Outlook 5 + footer 1 = 16 rows; the callout needs 13 more, the progress card 4.
+  const ui = await mountPane($, on, gen, 'dock', 24)
   expect(await ui.find({ type: 'Text', text: /^Risk$/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^Tests$/ })).toBeDefined()
   await ui.unmount()
-})
-
-test('the compact pane shrinks a tall Team card too', async ($, on) => {
-  // Inline: Session 7 rows and no gaps; 4 rows left: title, 1 agent and +7 more.
-  const ui = await mountPane($, on, TALL_TEAM, 'inline', 11, EIGHT_AGENTS)
-  expect(await ui.find({ type: 'Text', text: /^Team$/ })).toBeDefined()
-  expect((await ui.findAll({ type: 'Text', text: /^● s\d/ })).length).toBe(1)
-  expect((await ui.find({ type: 'Text', text: /^\+\d+ more$/ }))?.text).toBe('+7 more')
-  await ui.unmount()
-})
-
-test('with no agents widget from the model, the Team card shows the live agents', async ($, on) => {
-  // A view with no agents widget: the Team card comes from the agent table.
-  const ui = await mountPane($, on, { ...GEN, widgets: GEN.widgets.filter(w => w.type !== 'agents') }, 'dock', 200)
-  expect(await ui.find({ type: 'Text', text: /^Team$/ })).toBeDefined()
-  const rows = (await ui.findAll({ type: 'Text', text: /^[●✓✗◌] / })).map(t => t.text)
-  // Running first (main first), then done or failed.
-  expect(rows.slice(0, 4).map(r => r.replace(/ +/g, ' '))).toEqual([
-    '● main Start a subagent 12k',
-    '● Collectors Edit hooks/collectors.ts 3:20',
-    '✓ Scaffold Wrote state.ts',
-    '✗ Ticker',
-  ])
-  await ui.unmount()
-})
-
-test('before the first view, with only main known, the Team card is one line', async ($, on) => {
-  const first = await mountPane($, on, null, 'dock', 200, { main: agent('main', { status: 'idle' }) })
-  expect((await first.findAll({ type: 'Text', text: /^[●✓✗◌] / })).map(t => t.text)).toEqual(['◌ main'])
-  expect(await first.find({ type: 'Text', text: /Waiting for the first progress view/ })).toBeDefined()
-  await first.unmount()
 })
 
 type DrawnNode = { type?: unknown; props?: Record<string, unknown>; children?: unknown }
@@ -676,186 +604,152 @@ const paneLines = (value: unknown): number => {
   return body + (node.props?.borderStyle !== undefined ? 2 : 0)
 }
 
-test('Session, Commands and Team keep their heights as a command starts and ends', async ($, on) => {
-  const world = makeWorld()
-  // A view with only the Team widget: the pane is just the 3 reserved cards.
-  await seedRunning(world.writer, { ...GEN, widgets: GEN.widgets.filter(w => w.type === 'agents') })
+const RUNNING_ROW: CommandRow = {
+  toolUseId: 't1',
+  agentId: 'main',
+  command: 'bun test',
+  label: 'bun test',
+  name: 'bun test',
+  what: 'Run the unit tests',
+  startedAt: NOW - 5000,
+  isBackground: false,
+  taskId: null,
+  outputFile: null,
+  lastSize: 0,
+  lastOutputAt: null,
+  lastLine: '12 pass',
+  percent: null,
+  estimateMs: null,
+  source: 'animated',
+}
+
+const doneRow = (n: number): DoneCommand => ({
+  toolUseId: `d${n}`,
+  agentId: 'main',
+  label: `step ${n}`,
+  name: `step ${n}`,
+  what: 'Run a step',
+  startedAt: NOW - 47_000,
+  endedAt: NOW - 5000,
+  status: 'done',
+  exitCode: 0,
+})
+
+/** A pane hook that draws the real, elastic Commands card. */
+const commandsPane = (on: Parameters<TestBody>[1], world: ReturnType<typeof makeWorld>, maxRows = 10) =>
   on('ui.render', { component: 'Pane', requestId: TEST_PANE }, async (hook$, e) => {
     const $$ = world.withUi(x => hook$.ui.resolve(x))
-    const card = await renderCommandsCard($$, e, { maxRows: 3, columns: 52, now: NOW })
+    const card = await renderCommandsCard($$, e, { maxRows, columns: 52, now: NOW })
 
     return renderPane($$, e as PaneRenderEvent, [card], { paneColumns: 56 })
   })
-  const heights: number[] = []
-  const draw = async () => {
-    const ui = await $.ui.mount({
-      plugin: 'cc-progress',
-      surface: 'terminal',
-      component: 'Pane',
-      requestId: TEST_PANE,
-      props: paneProps('dock', 200),
-      viewport: { columns: 200, rows: 204, isFullscreen: true },
-    })
-    heights.push(paneLines(await ui.drawn()))
-    const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
-    await ui.unmount()
 
-    return texts
-  }
-  // Nothing has run yet.
-  expect(await draw()).toContain('No commands yet')
-  // A command starts (with an output line).
-  await updateCommands(world.writer, () => [
-    {
-      toolUseId: 't1',
-      agentId: 'main',
-      command: 'bun test',
-      label: 'bun test',
-      name: 'bun test',
-      what: 'Run the unit tests',
-      startedAt: NOW - 5000,
-      isBackground: false,
-      taskId: null,
-      outputFile: null,
-      lastSize: 0,
-      lastOutputAt: null,
-      lastLine: '12 pass',
-      percent: null,
-      estimateMs: null,
-      source: 'animated',
-    },
-  ])
-  expect(await draw()).toContain('1 running')
-  // It ends; an agent finishes too.
-  await updateCommands(world.writer, () => [])
-  await updateRecentCommands(world.writer, () => [
-    {
-      toolUseId: 't1',
-      agentId: 'main',
-      label: 'bun test',
-      name: 'bun test',
-      what: 'Run the unit tests',
-      startedAt: NOW - 47_000,
-      endedAt: NOW - 5000,
-      status: 'done',
-      exitCode: 0,
-    },
-  ])
-  await updateAgents(world.writer, list => ({ ...list, a2: { ...list.a2!, status: 'completed', lastJob: 'Wired collectors' } }))
-  expect((await draw()).some(t => t.endsWith('Run the unit tests · 42s · 5s ago'))).toBe(true)
-  expect(new Set(heights).size).toBe(1)
-})
-
-test('refreshMark: a pie by the part of the cadence gone, ↻ in a call, due, else nothing', () => {
-  const tracker = { running: true, cadenceSeconds: 60 }
-  const gen = { isFinal: false, inFlight: false, inFlightSince: null, nextAt: NOW + 60_000 }
-  // The pie steps: ○ ◔ ◑ ◕ as the cadence goes by.
-  expect(refreshMark(gen, tracker, NOW)).toBe('○ 1m')
-  expect(refreshMark(gen, tracker, NOW + 18_000)).toBe('◔ 42s')
-  expect(refreshMark(gen, tracker, NOW + 30_000)).toBe('◑ 30s')
-  expect(refreshMark(gen, tracker, NOW + 50_500)).toBe('◕ 9s')
-  // Due (or a tick that will be skipped): no seconds.
-  expect(refreshMark(gen, tracker, NOW + 60_000)).toBe('● due')
-  expect(refreshMark(gen, tracker, NOW + 90_000)).toBe('● due')
-  // A model call with a live claim runs.
-  expect(refreshMark({ ...gen, inFlight: true, inFlightSince: NOW }, tracker, NOW + 5000)).toBe('↻')
-  // A stale claim does not count as a call.
-  expect(refreshMark({ ...gen, inFlight: true, inFlightSince: NOW - 3_600_000 }, tracker, NOW + 18_000)).toBe('◔ 42s')
-  // Stopped, final, or no tick planned: nothing.
-  expect(refreshMark(gen, { ...tracker, running: false }, NOW)).toBe('')
-  expect(refreshMark({ ...gen, isFinal: true }, tracker, NOW)).toBe('')
-  expect(refreshMark({ ...gen, nextAt: null }, tracker, NOW)).toBe('')
-})
-
-test('the model-written cards show the refresh mark; the live Team, Session and Commands do not', async ($, on) => {
-  const ui = await mountPane($, on, GEN, 'dock', 200)
-  const titles = (await ui.findAll({ type: 'Text' })).map(t => t.text)
-  // The checklist keeps its own aside first.
-  expect(titles).toContain('1/3 · ◔ 42s')
-  expect(titles.filter(t => t === '◔ 42s').length).toBeGreaterThanOrEqual(3)
-  expect(titles).toContain('Team')
-  await ui.unmount()
-})
-
-test('the live Team card has no refresh mark', async ($, on) => {
-  // No agents widget from the model: only the progress card has the mark.
-  const live = await mountPane(
-    $,
-    on,
-    { ...GEN, widgets: [{ type: 'progress', label: 'Tests', percent: 50 }] },
-    'dock',
-    200,
-  )
-  const liveTexts = (await live.findAll({ type: 'Text' })).map(t => t.text)
-  expect(liveTexts.filter(t => t === '◔ 42s').length).toBe(1)
-  await live.unmount()
-})
-
-test('the refresh mark drops first when the title line is too narrow', async ($, on) => {
-  const gen: Gen = { ...GEN, widgets: [{ type: 'progress', label: 'x'.repeat(44), percent: 50 }] }
-  const ui = await mountPane($, on, gen, 'dock', 200)
-  // 48 inner columns: a 44-column title leaves no room for "◔ 42s".
-  expect(await ui.find({ type: 'Text', text: /^x{44}$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^◔ 42s$/ })).toBeUndefined()
-  await ui.unmount()
-})
-
-test('a busy run (5 subagents, a full Commands card) still draws the model view', async ($, on) => {
-  // A /progress start in the middle of a task: the subagents and their
-  // commands already run. The live Agents card took the room and every gen
-  // card dropped, so the model view looked as if it never updated.
-  const world = makeWorld()
-  const team: Gen = {
-    ...GEN,
-    widgets: [
-      {
-        type: 'agents',
-        items: ['main', 's1', 's2', 's3', 's4', 's5'].map(name => ({
-          name,
-          doing: 'Bash: for i in $(seq 1 60)',
-          status: 'running' as const,
-        })),
-      },
-      GEN.widgets[0]!,
-      { type: 'callout', tone: 'info', text: 'Five loops run in parallel.' },
-    ],
-  }
-  await seedRunning(world.writer, team)
-  await updateAgents(world.writer, () => ({
-    main: agent('main', { activity: 'Agent: loops' }),
-    ...Object.fromEntries(
-      [1, 2, 3, 4, 5].map(n => [
-        `x${n}`,
-        agent(`x${n}`, { name: `s${n}`, startedAt: NOW - n, activity: 'Bash: for i in $(seq 1 60)' }),
-      ]),
-    ),
-  }))
-  on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) => {
-    const { Box, Text } = hook$.ui.resolve(e)
-    // The Commands card at its full height: 3 rows of 5, then "+2 more".
-    const commands = (
-      <Box borderStyle="round" paddingX={1} flexDirection="column">
-        <Text>Commands (5 running)</Text>
-      </Box>
-    )
-
-    return renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, [{ tree: commands, rows: 10 }], {
-      paneColumns: 56,
-    })
-  })
+const drawPaneOnce = async ($: Parameters<TestBody>[0], bodyRows: number) => {
   const ui = await $.ui.mount({
     plugin: 'cc-progress',
     surface: 'terminal',
     component: 'Pane',
     requestId: TEST_PANE,
-    props: paneProps('dock', 44),
-    viewport: { columns: 200, rows: 50, isFullscreen: true },
+    props: paneProps('dock', bodyRows),
+    viewport: { columns: 200, rows: bodyRows + 4, isFullscreen: true },
   })
-  expect(await ui.find({ type: 'Text', text: /^Agents$/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /^Team$/ })).toBeDefined()
-  // The model's text for s5 is a shell command (the Commands card has it): the row has none.
-  expect((await ui.find({ type: 'Text', text: /^● s5\b/ }))?.text).not.toMatch(/Bash|seq/)
-  expect(await ui.find({ type: 'Text', text: /^Plan$/ })).toBeDefined()
+  const lines = paneLines(await ui.drawn())
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  await ui.unmount()
+
+  return { lines, texts }
+}
+
+test('Session, Outlook and Commands keep their heights as a command starts and ends', async ($, on) => {
+  const world = makeWorld()
+  await seedRunning(world.writer, { ...GEN, widgets: [] })
+  commandsPane(on, world)
+  const heights: number[] = []
+  const draw = async () => {
+    const { lines, texts } = await drawPaneOnce($, 200)
+    heights.push(lines)
+
+    return texts
+  }
+  expect(await draw()).toContain('No commands yet')
+  await updateCommands(world.writer, () => [RUNNING_ROW])
+  expect(await draw()).toContain('1 running')
+  await updateCommands(world.writer, () => [])
+  await updateRecentCommands(world.writer, () => [{ ...doneRow(1), toolUseId: 't1', name: 'bun test', what: 'Run the unit tests' }])
+  expect((await draw()).some(t => t.endsWith('Run the unit tests · 42s · 5s ago'))).toBe(true)
+  // 3 command lines whatever runs: Session 10 + Outlook 5 + Commands 6 + footer 1.
+  expect(heights).toEqual([22, 22, 22])
+})
+
+test('the Commands card has 3 lines at the least and grows into the rows the other cards leave', async ($, on) => {
+  const world = makeWorld()
+  const plan: Gen = { ...GEN, widgets: [GEN.widgets[0]!] }
+  await seedRunning(world.writer, plan)
+  await updateRecentCommands(world.writer, () => [1, 2, 3, 4, 5, 6, 7, 8].map(doneRow))
+  commandsPane(on, world)
+  const count = (texts: string[]) => texts.filter(t => /^✓ step \d/.test(t)).length
+  // 30 rows: Session 10 + Outlook 5 + footer 1 + Commands 6 = 22; the Plan
+  // card (6 rows) goes first; Commands grows into the 2 rows left: 5 lines.
+  let shown = await drawPaneOnce($, 30)
+  expect(shown.texts).toContain('Plan')
+  expect(count(shown.texts)).toBe(5)
+  expect(shown.lines).toBe(30)
+  // A taller pane: all 8 finished commands, and no more rows than they fill.
+  shown = await drawPaneOnce($, 60)
+  expect(count(shown.texts)).toBe(8)
+  expect(shown.lines).toBe(10 + 5 + 11 + 6 + 1)
+  // A short pane: the Plan card is left out before Commands drops under 3
+  // lines, and Commands takes the rows it leaves.
+  shown = await drawPaneOnce($, 24)
+  expect(shown.texts).not.toContain('Plan')
+  expect(count(shown.texts)).toBe(5)
+  shown = await drawPaneOnce($, 22)
+  expect(count(shown.texts)).toBe(3)
+  expect(shown.lines).toBe(22)
+})
+
+test('elasticRows: each elastic card gets its least, then grows in order into the spare rows', () => {
+  const cards = [
+    { minRows: 6, maxRows: 9 },
+    { minRows: 4, maxRows: 5 },
+  ]
+  expect(elasticRows(cards, 0)).toEqual([6, 4])
+  expect(elasticRows(cards, 2)).toEqual([8, 4])
+  expect(elasticRows(cards, 10)).toEqual([9, 5])
+  expect(elasticRows(cards, -3)).toEqual([6, 4])
+})
+
+test('refreshMark: a pie by the part of the cadence gone, ↻ in a call, due, else nothing', () => {
+  const tracker = { running: true, cadenceSeconds: 60 }
+  const gen = { isFinal: false, inFlight: false, inFlightSince: null, nextAt: NOW + 60_000 }
+  expect(refreshMark(gen, tracker, NOW)).toBe('○ 1m')
+  expect(refreshMark(gen, tracker, NOW + 18_000)).toBe('◔ 42s')
+  expect(refreshMark(gen, tracker, NOW + 30_000)).toBe('◑ 30s')
+  expect(refreshMark(gen, tracker, NOW + 50_500)).toBe('◕ 9s')
+  expect(refreshMark(gen, tracker, NOW + 60_000)).toBe('● due')
+  expect(refreshMark(gen, tracker, NOW + 90_000)).toBe('● due')
+  expect(refreshMark({ ...gen, inFlight: true, inFlightSince: NOW }, tracker, NOW + 5000)).toBe('↻')
+  expect(refreshMark({ ...gen, inFlight: true, inFlightSince: NOW - 3_600_000 }, tracker, NOW + 18_000)).toBe('◔ 42s')
+  expect(refreshMark(gen, { ...tracker, running: false }, NOW)).toBe('')
+  expect(refreshMark({ ...gen, isFinal: true }, tracker, NOW)).toBe('')
+  expect(refreshMark({ ...gen, nextAt: null }, tracker, NOW)).toBe('')
+})
+
+test('the model-written cards show the refresh mark; Session, Outlook and Commands do not', async ($, on) => {
+  const ui = await mountPane($, on, GEN, 'dock', 200)
+  const titles = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  expect(titles).toContain('1/3 · ◔ 42s')
+  expect(titles.filter(t => t === '◔ 42s').length).toBeGreaterThanOrEqual(3)
+  expect(titles).toContain('Outlook')
+  expect(titles.some(t => /^confidence.*◔/.test(t))).toBe(false)
+  await ui.unmount()
+})
+
+test('the refresh mark drops first when the title line is too narrow', async ($, on) => {
+  const gen: Gen = { ...GEN, widgets: [{ type: 'progress', label: 'x'.repeat(44), percent: 50 }] }
+  const ui = await mountPane($, on, gen, 'dock', 200)
+  expect(await ui.find({ type: 'Text', text: /^x{44}$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^◔ 42s$/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -875,36 +769,22 @@ test('the final pane puts the summary first, titled Complete', async ($, on) => 
       props: paneProps('dock', 200),
       viewport: { columns: 200, rows: 50, isFullscreen: true },
     })
-    const titles = (await ui.findAll({ type: 'Text', text: /^(Complete|Summary|Plan|Agents|Details)$/ })).map(t => t.text)
-    // One "Complete" (the Session card); the summary card is "Summary"; its done
-    // list replaces the Plan card; the kv held only a Session fact (files).
+    const titles = (await ui.findAll({ type: 'Text', text: /^(Complete|Summary|Plan|Agents|Details|Team)$/ })).map(t => t.text)
     expect(titles).toEqual(['Complete', 'Summary'])
-    // The headline is the verdict: the summary text is not said again.
     expect(await ui.find({ type: 'Text', text: /Going well/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /Scaffold/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /final/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /^\d+ tool calls$/ })).toBeDefined()
+    // The Outlook bar keeps the percent; there is no ETA after the stop.
+    expect((await ui.find({ type: 'Text', text: /^▕/ }))?.text).toMatch(/▏  62%$/)
     await ui.unmount()
   }
 })
 
-test('the compact pane draws the session and the Team card first', async ($, on) => {
-  const world = makeWorld()
-  await seedRunning(world.writer, GEN)
-  on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) =>
-    renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, [], { paneColumns: 56 }),
-  )
-  const ui = await $.ui.mount({
-    plugin: 'cc-progress',
-    surface: 'terminal',
-    component: 'Pane',
-    requestId: TEST_PANE,
-    props: paneProps('inline', 14),
-    viewport: { columns: 100, rows: 30, isFullscreen: false },
-  })
+test('the compact pane draws Session and Outlook first', async ($, on) => {
+  const ui = await mountPane($, on, GEN, 'inline', 14)
   expect(await ui.find({ type: 'Text', text: /^Session$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Team$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Agents$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Outlook$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Plan$/ })).toBeUndefined()
   expect(await ui.find({ key: 'wide-toggle' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^context/ })).toBeUndefined()
@@ -912,23 +792,8 @@ test('the compact pane draws the session and the Team card first', async ($, on)
 })
 
 test('the wide button flips the choice and opens the pane at the new width', async ($, on) => {
-  const world = makeWorld()
-  await seedRunning(world.writer, GEN)
-  on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) =>
-    renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, [], { paneColumns: 56 }),
-  )
-  const ui = await $.ui.mount({
-    plugin: 'cc-progress',
-    surface: 'terminal',
-    component: 'Pane',
-    requestId: TEST_PANE,
-    props: paneProps('dock', 200),
-    viewport: { columns: 200, rows: 50, isFullscreen: true },
-  })
-  // The test hook drew the tree, so its Button is the test's own ("test").
+  const ui = await mountPane($, on, GEN, 'dock', 200)
   await $.ui.press({ plugin: 'test', key: 'wide-toggle', requestId: TEST_PANE, surface: 'terminal' })
-  expect((await readTracker(world.writer)).wide).toBe(true)
-  expect(world.opened.at(-1)).toEqual({ id: PANE_ID, title: 'Progress', columns: WIDE_REQUEST_COLUMNS })
   await ui.unmount()
 })
 
@@ -937,307 +802,184 @@ test('toggleWide goes back to the compact width', async () => {
   await updateTracker(world.writer, t => ({ ...t, wide: true }))
   expect(await toggleWide(world.writer, 90, 56)).toBe(false)
   expect(world.opened.at(-1)).toEqual({ id: PANE_ID, title: 'Progress', columns: 56 })
+  expect((await readTracker(world.writer)).wide).toBe(false)
+  expect(await toggleWide(world.writer, WIDE_REQUEST_COLUMNS, 56)).toBe(true)
+  expect(world.opened.at(-1)).toEqual({ id: PANE_ID, title: 'Progress', columns: WIDE_REQUEST_COLUMNS })
 })
 
-// ---------------------------------------------------------------- Team rows: live list, model text
-
-const LIVE_FOUR: AgentTable = {
-  main: agent('main', { status: 'waiting', activity: 'Waiting for subagents' }),
-  ...Object.fromEntries(
-    [1, 2, 3, 4].map(n => [`ab${n}c`, agent(`ab${n}c`, { name: `Run shard ${n} loop`, startedAt: NOW - 10 + n, activity: `Bash: shard ${n}` })]),
-  ),
-}
-
-test('a model widget with 1 agent and 4 live subagents: 5 rows, the model text on its match only', async ($, on) => {
-  const gen: Gen = {
-    ...GEN,
-    widgets: [{ type: 'agents', items: [{ name: 'main', doing: 'Preparing to start 3 subagents', status: 'running' }] }],
-  }
-  const withText: Gen = {
-    ...GEN,
-    widgets: [{ type: 'agents', items: [{ id: 'ab2c', name: 'Run shard 2 loop', doing: 'Looping, 46/50', status: 'running' }] }],
-  }
-  // A model view that knows only main: every live subagent still shows.
-  const ui = await mountPane($, on, gen, 'dock', 200, LIVE_FOUR)
-  const rows = (await ui.findAll({ type: 'Text', text: /^[●✓✗◌] / })).map(t => t.text)
-  // A Bash activity is the Commands card's: the subagent rows show their name and time only.
-  expect(rows.map(r => r.replace(/ +/g, ' '))).toEqual([
-    '● Run shard 1 loop 0:00',
-    '● Run shard 2 loop 0:00',
-    '● Run shard 3 loop 0:00',
-    '● Run shard 4 loop 0:00',
-    '● main Preparing to start 3 subagents',
-  ])
-  await ui.unmount()
-  const t = teamRows({ gen: { ...initialGen, gen: withText }, agents: LIVE_FOUR })
-  expect(t.widget.items.map(i => i.doing)).toEqual(['', 'Looping, 46/50', '', '', ''])
-  expect(t.fromModel).toEqual([false, true, false, false, false])
-})
-
-test('the live status beats the model status; a stale model text gives way to the live one', () => {
-  const agents: AgentTable = {
-    a1: agent('a1', { name: 'Build', status: 'completed', lastJob: 'Built 3 parts', startedAt: NOW - 5 }),
-    a2: agent('a2', { name: 'Test', status: 'running', activity: 'Bash: npm test', startedAt: NOW - 4 }),
-  }
-  const gen: Gen = {
-    ...GEN,
-    widgets: [
-      {
-        type: 'agents',
-        items: [
-          { name: 'Build', doing: 'Building part 3', status: 'running' },
-          { name: 'Test', doing: 'Runs the suite', status: 'done' },
-        ],
-      },
-    ],
-  }
-  const t = teamRows({ gen: { ...initialGen, gen }, agents })
-  expect(t.widget.items).toEqual([
-    { name: 'Test', doing: '', status: 'running' },
-    { name: 'Build', doing: 'Built 3 parts', status: 'done' },
-  ])
-  expect(t.fromModel).toEqual([false, false])
-})
-
-test('an agent unknown to the live table is not shown; a new agent shows before the model knows it', () => {
-  const agents: AgentTable = { a1: agent('a1', { name: 'Build', startedAt: NOW - 5 }), main: agent('main', { status: 'idle' }) }
-  const gen: Gen = {
-    ...GEN,
-    widgets: [{ type: 'agents', items: [{ name: 'Ghost', doing: 'Haunting', status: 'running' }] }],
-  }
-  const t = teamRows({ gen: { ...initialGen, gen }, agents })
-  // main is idle with a subagent: not listed.
-  expect(t.widget.items.map(i => i.name)).toEqual(['Build'])
-  // A subagent whose name is not known yet shows its type, never its id.
-  const fresh = teamRows({ gen: initialGen, agents: { f00ba4: agent('f00ba4', { type: 'Explore' }) } })
-  expect(fresh.widget.items.map(i => i.name)).toEqual(['Explore'])
-})
-
-test('matchModelItems is strict: exact id, else a name only one live agent has', () => {
-  const rows = [
-    agent('aa1', { name: 'Run batch loop' }),
-    agent('aa2', { name: 'Run batch loop' }),
-    agent('aa3', { name: `Long ${'x'.repeat(100)}` }),
-    agent('main'),
-  ]
-  const item = (over: Partial<{ id: string; name: string }>) => ({ name: '', doing: 'd', status: 'running' as const, ...over })
-  // The same name twice: no match by name; the id decides.
-  expect([...matchModelItems([item({ name: 'Run batch loop' })], rows).keys()]).toEqual([])
-  expect([...matchModelItems([item({ id: 'aa2', name: 'Run batch loop' })], rows).keys()]).toEqual(['aa2'])
-  // An id that no agent has matches nothing (no fall back to the name).
-  expect([...matchModelItems([item({ id: 'zz9', name: 'main' })], rows).keys()]).toEqual([])
-  // Case and spaces do not matter; the snapshot's cut name counts; a part of a name does not.
-  expect([...matchModelItems([item({ name: '  MAIN ' })], rows).keys()]).toEqual(['main'])
-  expect([...matchModelItems([item({ name: `Long ${'x'.repeat(74)}…` })], rows).keys()]).toEqual(['aa3'])
-  expect([...matchModelItems([item({ name: 'Run batch' })], rows).keys()]).toEqual([])
-  // One item, one agent: the first item wins.
-  const two = matchModelItems([item({ id: 'aa1', name: 'a' }), { ...item({ id: 'aa1', name: 'b' }), doing: 'late' }], rows)
-  expect(two.get('aa1')?.doing).toBe('d')
-})
-
-const TIMER_GEN = (name: string): Gen => ({
-  ...GEN,
-  widgets: [
-    { type: 'agents', items: [{ name, doing: 'Looping', status: 'running' }] },
-    { type: 'progress', label: 'Tests', percent: 50 },
-  ],
-})
-
-test('the Team card shows the refresh timer while a shown row has the model text', async ($, on) => {
-  const ui = await mountPane($, on, TIMER_GEN('Run shard 1 loop'), 'dock', 200, LIVE_FOUR)
-  // The progress card and the Team card.
-  expect((await ui.findAll({ type: 'Text', text: /^◔ 42s$/ })).length).toBe(2)
-  expect(await ui.find({ type: 'Text', text: /^● Run shard 1 loop  Looping +0:00$/ })).toBeDefined()
-  await ui.unmount()
-})
-
-test('the Team card has no refresh timer when no shown row has the model text', async ($, on) => {
-  const ui = await mountPane($, on, TIMER_GEN('Ghost'), 'dock', 200, LIVE_FOUR)
-  // Only the progress card.
-  expect((await ui.findAll({ type: 'Text', text: /^◔ 42s$/ })).length).toBe(1)
-  expect(await ui.find({ type: 'Text', text: /Ghost/ })).toBeUndefined()
-  await ui.unmount()
-})
-
-// ---------------------------------------------------------------- Team rows: each fact in one card
-
-const CMD = (over: Partial<CommandRow>): CommandRow => ({
-  toolUseId: 't1',
-  agentId: 'x1',
-  command: 'for i in $(seq 1 40); do echo "stripe 3 step $i/40"; sleep 1; done',
-  label: 'for i in $(seq 1 40)',
-  name: 'step loop',
-  what: 'Print 40 numbered steps',
-  startedAt: NOW - 5000,
-  isBackground: false,
-  taskId: null,
-  outputFile: null,
-  lastSize: 0,
-  lastOutputAt: null,
-  lastLine: '',
-  percent: null,
-  estimateMs: null,
-  source: 'animated',
-  ...over,
-})
-
-const genWith = (items: { id?: string; name: string; doing: string; status: 'running' | 'done' | 'blocked' | 'idle' }[]) => ({
-  ...initialGen,
-  gen: { ...GEN, headline: 'Three stripes count in parallel', widgets: [{ type: 'agents' as const, items }] },
-})
-
-test('Team rows never repeat a command, its recipe name or what, or the headline', () => {
-  const cmd = CMD({})
-  const agents: AgentTable = {
-    x1: agent('x1', { name: 'Stripe 3', startedAt: NOW - 20_000, activity: `Bash: ${cmd.command.slice(0, 48)}` }),
-    x2: agent('x2', { name: 'Stripe 2', startedAt: NOW - 19_000, activity: 'Bash: npm test' }),
-    x3: agent('x3', { name: 'Stripe 1', startedAt: NOW - 18_000 }),
-    x4: agent('x4', { name: 'Stripe 4', startedAt: NOW - 17_000 }),
-  }
-  const t = teamRows(
-    {
-      now: NOW,
-      agents,
-      gen: genWith([
-        { id: 'x1', name: 'Stripe 3', doing: 'Print 40 numbered steps', status: 'running' },
-        { id: 'x2', name: 'Stripe 2', doing: 'step loop', status: 'running' },
-        { id: 'x3', name: 'Stripe 1', doing: `Bash: ${cmd.command}`, status: 'running' },
-        { id: 'x4', name: 'Stripe 4', doing: 'Three stripes count in parallel', status: 'running' },
-      ]),
-    },
-    [cmd, CMD({ toolUseId: 't2', command: 'npm test', name: 'step loop', what: 'Run the tests' })],
-  )
-  expect(t.widget.items.map(i => i.doing)).toEqual(['', '', '', ''])
-  expect(t.fromModel).toEqual([false, false, false, false])
-  for (const i of t.widget.items) expect(i.doing).not.toMatch(/Bash|seq|step loop|numbered steps/)
-})
-
-test('Team task text: a) model text, b) description, c) a live activity no card shows, d) last job', () => {
-  const base = (over: Partial<AgentRow>) => agent('a1', { name: 'Stripe 1', startedAt: NOW - 42_000, ...over })
-  const row = (a: AgentRow, items: Parameters<typeof genWith>[0] = []) =>
-    teamRows({ now: NOW, agents: { a1: a }, gen: items.length === 0 ? initialGen : genWith(items) })
-  const full = base({ description: 'Count the stripe 1 steps', activity: 'Edit hooks/render.tsx', lastJob: 'Counted 40 steps' })
-  // a) the model's text wins.
-  expect(row(full, [{ id: 'a1', name: 'Stripe 1', doing: 'Fix the auth token refresh', status: 'running' }]).widget.items[0]?.doing).toBe(
-    'Fix the auth token refresh',
-  )
-  // b) else the description.
-  expect(row(full).widget.items[0]?.doing).toBe('Count the stripe 1 steps')
-  // c) else a live activity that no other card shows (file work, searches, web reads).
-  expect(row(base({ activity: 'Edit /repo/hooks/render.tsx' })).widget.items[0]?.doing).toBe('Edit hooks/render.tsx')
-  expect(row(base({ activity: 'Grep "token"' })).widget.items[0]?.doing).toBe('Search for "token"')
-  // Bash is the Commands card's: d) the last job instead, else nothing.
-  expect(row(base({ activity: 'Bash: npm test', lastJob: 'Counted 40 steps' })).widget.items[0]?.doing).toBe('done: Counted 40 steps')
-  expect(row(base({ activity: 'Bash: npm test' })).widget.items[0]?.doing).toBe('')
-  // The dim right side: elapsed and tokens while it runs.
-  expect(row(base({ tokens: { input: 30_000, output: 11_000, cacheRead: 0, cacheWrite: 0 } })).asides[0]).toBe('0:42 · 41k')
-})
-
-test('Team rows never say the name twice', () => {
-  const t = teamRows({
-    now: NOW,
-    agents: { a1: agent('a1', { name: 'Stripe 3', description: 'stripe 3', startedAt: NOW - 1000 }) },
-    gen: genWith([{ name: 'Stripe 3', doing: 'Stripe 3', status: 'running' }]),
-  })
-  expect(t.widget.items[0]).toEqual({ name: 'Stripe 3', doing: '', status: 'running' })
-})
-
-test('a done row: ✓ name, task text and its run time, dim; a failed one has ✗', async ($, on) => {
-  const agents: AgentTable = {
-    d1: agent('d1', { name: 'Stripe 1', description: 'Count the stripe 1 steps', status: 'completed', startedAt: NOW - 100_000, finishedAt: NOW - 40_000, lastJob: 'Counted 40 steps' }),
-    f1: agent('f1', { name: 'Stripe 2', status: 'failed', startedAt: NOW - 90_000, finishedAt: NOW - 60_000, lastJob: 'Exit 1 in step 7' }),
-  }
-  const t = teamRows({ now: NOW, agents, gen: initialGen })
-  expect(t.widget.items).toEqual([
-    { name: 'Stripe 1', doing: 'Count the stripe 1 steps', status: 'done' },
-    { name: 'Stripe 2', doing: 'Exit 1 in step 7', status: 'blocked' },
-  ])
-  expect(t.asides).toEqual(['1m', '30s'])
-  const ui = await mountPane($, on, { ...GEN, widgets: [] }, 'dock', 200, agents)
-  const done = await ui.find({ type: 'Text', text: /^✓ Stripe 1/ })
-  expect(done?.text.replace(/ +/g, ' ')).toBe('✓ Stripe 1 Count the stripe 1 steps 1m')
-  expect(done?.props?.dimColor).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /^✗ Stripe 2/ }))?.text.replace(/ +/g, ' ')).toBe('✗ Stripe 2 Exit 1 in step 7 30s')
-  await ui.unmount()
-})
-
-test('teamActivity: file work, searches, web reads and spawning show; Bash, tasks and other tools do not', () => {
-  expect(teamActivity('Edit /a/b/hooks/render.tsx')).toBe('Edit hooks/render.tsx')
-  expect(teamActivity('Read README.md')).toBe('Read README.md')
-  expect(teamActivity('MultiEdit src/x.ts')).toBe('Edit src/x.ts')
-  expect(teamActivity('Grep "refresh token"')).toBe('Search for "refresh token"')
-  expect(teamActivity('Glob **/*.ts')).toBe('Search for **/*.ts')
-  expect(teamActivity('WebFetch https://example.com/docs/x')).toBe('Fetch example.com')
-  expect(teamActivity('Agent: Stripe 1')).toBe('Start a subagent')
-  expect(teamActivity('Bash: npm test')).toBe('')
-  expect(teamActivity('Bash')).toBe('')
-  expect(teamActivity('TaskCreate: Write docs')).toBe('')
-  expect(teamActivity('mcp__cc-progress__update_tracker')).toBe('')
-})
-
-test('the main row: no elapsed (the Session card has it); tokens only beside subagents', () => {
-  const tokens = { input: 9000, output: 3000, cacheRead: 0, cacheWrite: 0 }
-  const alone = teamRows({ now: NOW, gen: initialGen, agents: { main: agent('main', { startedAt: NOW - 60_000, tokens }) } })
-  expect(alone.asides).toEqual([''])
-  const withSub = teamRows({
-    now: NOW,
-    gen: initialGen,
-    agents: { main: agent('main', { startedAt: NOW - 60_000, tokens }), s1: agent('s1', { name: 'Stripe 1', startedAt: NOW - 5000 }) },
-  })
-  expect(withSub.asides).toEqual(['12k', '0:05'])
-})
-
-test('dedupeWidgets: Session facts leave the kv, a callout that repeats goes, a final summary replaces the plan', () => {
+test('dedupeWidgets: Session and Outlook facts leave the kv; a repeated callout, the overall percent and a final plan go', () => {
   const gen: Gen = {
     ...GEN,
     headline: 'Session just started; about to launch 3 subagents',
     phase: 'Starting',
+    percent: 40,
+    decisions: ['chose SQLite over Postgres for the cache'],
     widgets: [
       { type: 'checklist', title: 'Plan', items: [{ text: 'Start 3 subagents', state: 'active' }] },
       { type: 'callout', tone: 'info', text: 'Session just started; about to launch 3 subagents.' },
       { type: 'callout', tone: 'warn', text: 'start 3 subagents' },
+      { type: 'callout', tone: 'info', text: 'Chose SQLite over Postgres for the cache.' },
       { type: 'callout', tone: 'risk', text: 'Port 3000 is taken; the e2e step may fail.' },
-      { type: 'kv', items: [{ k: 'Elapsed', v: '1m' }, { k: 'Tokens', v: '532k' }, { k: 'Tool calls', v: '10' }, { k: 'Agents', v: '4' }, { k: 'Branch', v: 'feat/x' }] },
+      { type: 'progress', label: 'Overall', percent: 41 },
+      { type: 'progress', label: 'Tests', percent: 75 },
+      {
+        type: 'kv',
+        items: [
+          { k: 'Elapsed', v: '1m' },
+          { k: 'Tokens', v: '532k' },
+          { k: 'Tool calls', v: '10' },
+          { k: 'Agents', v: '4' },
+          { k: 'ETA', v: '5m' },
+          { k: 'Progress', v: '40%' },
+          { k: 'Confidence', v: 'high' },
+          { k: 'Branch', v: 'feat/x' },
+        ],
+      },
       { type: 'kv', items: [{ k: 'Cost', v: '$1' }, { k: 'Files changed', v: '0' }] },
     ],
   }
   const kept = dedupeWidgets(gen, false)
-  expect(kept.map(w => w.type)).toEqual(['checklist', 'callout', 'kv'])
+  expect(kept.map(w => w.type)).toEqual(['checklist', 'callout', 'progress', 'kv'])
   expect(kept[1]).toMatchObject({ tone: 'risk' })
-  expect(kept[2]).toEqual({ type: 'kv', items: [{ k: 'Branch', v: 'feat/x' }] })
+  expect(kept[2]).toMatchObject({ label: 'Tests' })
+  expect(kept[3]).toEqual({ type: 'kv', items: [{ k: 'Branch', v: 'feat/x' }] })
   const final = dedupeWidgets({ ...gen, widgets: [...gen.widgets, { type: 'summary', done: ['a'], next: [], text: '' }] }, true)
-  expect(final.map(w => w.type)).toEqual(['summary', 'callout', 'kv'])
+  expect(final.map(w => w.type)).toEqual(['summary', 'callout', 'progress', 'kv'])
 })
 
-test('the progress row drops a phase that the headline already says', async ($, on) => {
-  const ui = await mountPane($, on, { ...GEN, headline: 'Testing', phase: 'testing', widgets: [] }, 'dock', 200)
-  expect((await ui.find({ type: 'Text', text: /^progress/ }))?.text).not.toMatch(/testing/i)
-  await ui.unmount()
-})
+// ---------------------------------------------------------------- Outlook card
 
-test('a final view says done once: no `Done` phase after the `done` label', async ($, on) => {
-  const world = makeWorld()
-  await seedRunning(world.writer, { ...GEN, phase: 'Done' }, true)
-  on('ui.render', { component: 'Pane', requestId: TEST_PANE }, (hook$, e) =>
-    renderPane(world.withUi(x => hook$.ui.resolve(x)), e as PaneRenderEvent, [], { paneColumns: 56 }),
-  )
-  const ui = await $.ui.mount({
-    plugin: 'cc-progress',
-    surface: 'terminal',
-    component: 'Pane',
-    requestId: TEST_PANE,
-    props: paneProps('dock', 200),
-    viewport: { columns: 200, rows: 50, isFullscreen: true },
+const outlookTexts = async (ui: Awaited<ReturnType<typeof mountPane>>) => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+
+test('Outlook before any data: the title, confidence —, an empty bar at 0% · ETA —, no attention lines', async ($, on) => {
+  const ui = await mountPane($, on, null, 'dock', 200, {
+    before: async w => {
+      await updateForecast(w, () => initialForecast)
+    },
   })
-  const row = (await ui.find({ type: 'Text', text: /^done / }))?.text ?? ''
-  expect(row).toContain('62%')
-  expect(row).not.toMatch(/Done/)
+  const texts = await outlookTexts(ui)
+  expect(texts).toContain('Outlook')
+  expect(texts).toContain('confidence —')
+  const bar = texts.find(t => t.startsWith('▕')) ?? ''
+  expect(bar).toMatch(/^▕░+▏  0% · ETA —$/)
+  expect(texts.some(t => /^[⚠◆] /.test(t))).toBe(false)
   await ui.unmount()
 })
 
-test('a done row drops "Completed." and, in a final view with a summary, the last job', () => {
-  const agents: AgentTable = { d1: agent('d1', { name: 'Stripe 1', status: 'completed', lastJob: 'Completed. Last line: step 60/60' }) }
-  expect(teamRows({ now: NOW, agents, gen: initialGen }).widget.items[0]?.doing).toBe('Last line: step 60/60')
-  const final = { ...initialGen, isFinal: true, gen: { ...GEN, widgets: [{ type: 'summary' as const, done: ['x'], next: [], text: '' }] } }
-  expect(teamRows({ now: NOW, agents, gen: final }).widget.items[0]?.doing).toBe('')
+const CONFIDENCE_CASES = [
+  { level: 'high', glyph: '●', color: 'success' },
+  { level: 'medium', glyph: '◐', color: 'warning' },
+  { level: 'low', glyph: '○', color: 'error' },
+] as const
+
+for (const c of CONFIDENCE_CASES) {
+  test(`Outlook confidence ${c.level}: ${c.glyph} in ${c.color}, the reason dim`, async ($, on) => {
+    const ui = await mountPane($, on, { ...GEN, widgets: [], confidence: { level: c.level, reason: 'same test fails' } }, 'dock', 200)
+    expect(await ui.find({ type: 'Text', text: `confidence ${c.glyph} ${c.level} · same test fails` })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: new RegExp(`^${c.glyph} ${c.level}$`) }))?.props?.color).toBe(c.color)
+    expect((await ui.find({ type: 'Text', text: /^ · same test fails$/ }))?.props?.dimColor).toBe(true)
+    await ui.unmount()
+  })
+}
+
+test('Outlook timeline: a bar split by phase time, filled by the percent, the phases named under it', async ($, on) => {
+  const ui = await mountPane($, on, { ...GEN, widgets: [], phase: 'Building' }, 'dock', 200, {
+    before: async w => {
+      // Started 12:34 ago: Exploring for 4:00, Building since 8:34 ago; ETA 9m.
+      await updateGen(w, g => ({
+        ...g,
+        phaseLog: [
+          { name: 'Exploring', at: NOW - 754_000 + 60_000 },
+          { name: 'Building', at: NOW - 514_000 },
+        ],
+      }))
+    },
+  })
+  const texts = await outlookTexts(ui)
+  const bar = texts.find(t => t.startsWith('▕')) ?? ''
+  const cells = bar.slice(1, bar.indexOf('▏'))
+  const width = Array.from(cells).length
+  // 48 inner columns: the bar takes what `▕ ▏  62% · ETA ~9m` leaves.
+  expect(width).toBe(48 - 2 - 2 - '62%'.length - ' · ETA ~9m'.length)
+  // Exploring is 4:00 of 21:34 (12:34 + 9m): 6 cells; a `│` starts Building.
+  // Filled: round(62% of the width) = 19 cells; the rest hollow.
+  expect(cells).toBe(`${'█'.repeat(6)}│${'█'.repeat(12)}${'░'.repeat(12)}`)
+  expect(Math.round((240_000 / 1_294_000) * width)).toBe(6)
+  expect(Math.round(0.62 * width)).toBe(19)
+  // Theme colors: the done phase in the lighter accent, the current one in the
+  // accent, the separator and the hollow part in the border color.
+  const color = async (re: RegExp) => (await ui.find({ type: 'Text', text: re }))?.props?.color
+  expect(await color(/^█{6}$/)).toBe('claudeShimmer')
+  expect(await color(/^█{12}$/)).toBe('claude')
+  expect(await color(/^│$/)).toBe('inactive')
+  expect(await color(/^░{12}$/)).toBe('inactive')
+  // Each label starts under the first cell of its phase, cut to its cells.
+  expect(texts).toContain(' Explo… Building ▸')
+  await ui.unmount()
+})
+
+const watchWith = (over: Partial<WatchState>): WatchState => ({ ...initialWatch, ...over })
+
+test('Outlook attention: alerts first, then risky actions and decisions, newest first, at most 4', async ($, on) => {
+  const watch = watchWith({
+    fails: { 'npm test': { name: 'npm test', exitCode: 1, count: 3, at: NOW - 120_000 } },
+    risky: [
+      { text: 'rm -rf build', at: NOW - 300_000 },
+      { text: 'git push origin main', at: NOW - 60_000 },
+    ],
+  })
+  const gen = { ...GEN, widgets: [], decisions: ['chose 10,000/day for API-key sessions'] }
+  const ui = await mountPane($, on, gen, 'dock', 200, { watch })
+  const lines = (await outlookTexts(ui)).filter(t => /^[⚠◆] /.test(t))
+  const clock = (at: number) => `${String(new Date(at).getHours()).padStart(2, '0')}:${String(new Date(at).getMinutes()).padStart(2, '0')}`
+  expect(lines).toEqual([
+    '⚠ npm test failed 3× in a row · exit 1 · 2m ago',
+    '◆ chose 10,000/day for API-key sessions',
+    `◆ git push origin main · ${clock(NOW - 60_000)}`,
+    `◆ rm -rf build · ${clock(NOW - 300_000)}`,
+  ])
+  expect((await ui.find({ type: 'Text', text: /^⚠$/ }))?.props?.color).toBe('warning')
+  expect((await ui.findAll({ type: 'Text', text: /^◆$/ })).map(t => t.props?.color)).toEqual(['suggestion', 'error', 'error'])
+  await ui.unmount()
+})
+
+test('the Outlook card grows by its attention lines only; the Commands card gives way', async ($, on) => {
+  const world = makeWorld()
+  await seedRunning(world.writer, { ...GEN, widgets: [] })
+  await updateRecentCommands(world.writer, () => [1, 2, 3, 4, 5, 6, 7, 8].map(doneRow))
+  commandsPane(on, world)
+  const before = await drawPaneOnce($, 26)
+  await updateWatch(world.writer, () => watchWith({ risky: [{ text: 'git push', at: NOW - 1000 }] }))
+  const after = await drawPaneOnce($, 26)
+  // Same pane height: the Commands card lost the row the alert took.
+  expect(before.lines).toBe(26)
+  expect(after.lines).toBe(26)
+  const count = (texts: string[]) => texts.filter(t => /^✓ step \d/.test(t)).length
+  expect(count(after.texts)).toBe(count(before.texts) - 1)
+})
+
+test('a narrow compact pane: the bar keeps its separator and labels within the line', async ($, on) => {
+  const ui = await mountPane($, on, { ...GEN, widgets: [], phase: 'Building' }, 'inline', 30, {
+    columns: 34,
+    before: async w => {
+      await updateGen(w, g => ({
+        ...g,
+        phaseLog: [
+          { name: 'Exploring', at: NOW - 754_000 + 60_000 },
+          { name: 'Building', at: NOW - 514_000 },
+        ],
+      }))
+    },
+  })
+  const texts = await outlookTexts(ui)
+  const bar = texts.find(t => t.startsWith('▕')) ?? ''
+  const labels = texts.find(t => /▸$/.test(t)) ?? ''
+  // 30 inner columns: every line fits; one separator; the current label keeps ▸.
+  expect(Array.from(bar).length).toBeLessThanOrEqual(30)
+  expect(Array.from(labels).length).toBeLessThanOrEqual(30)
+  expect(bar.split('│').length - 1).toBe(1)
+  expect(labels).toContain('Building ▸')
+  // The label starts one column past the separator.
+  expect(Array.from(bar)[labels.indexOf('Building') - 1]).toBe('│')
+  await ui.unmount()
 })

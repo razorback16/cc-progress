@@ -7,7 +7,8 @@ const GOOD = {
   phase: 'implementation',
   percent: 48,
   etaMinutes: 12,
-  confidence: 'med',
+  confidence: { level: 'medium', reason: 'two tests fail' },
+  decisions: ['chose SQLite over Postgres'],
   widgets: [
     { type: 'progress', label: 'Tests', percent: 30 },
     { type: 'callout', tone: 'warn', text: 'Two tests fail' },
@@ -32,7 +33,8 @@ describe('validateGen', () => {
       phase: '',
       percent: 100,
       etaMinutes: null,
-      confidence: 'low',
+      confidence: null,
+      decisions: [],
       widgets: [],
     })
     expect(validateGen({ percent: '42%', etaMinutes: '7' })?.percent).toBe(42)
@@ -61,22 +63,19 @@ describe('validateGen', () => {
 describe('validateWidget', () => {
   test('clamps lists to 8 items and drops bad items', () => {
     const items = [
-      { name: '' },
+      { text: '' },
       'nonsense',
-      ...Array.from({ length: 10 }, (_, i) => ({ name: `a${i}`, doing: 'x', status: 'running' })),
+      ...Array.from({ length: 10 }, (_, i) => ({ text: `s${i}`, state: 'todo' })),
     ]
-    const w = validateWidget({ type: 'agents', items })
-    expect(w?.type).toBe('agents')
-    if (w?.type === 'agents') {
+    const w = validateWidget({ type: 'checklist', title: 'Plan', items })
+    expect(w?.type).toBe('checklist')
+    if (w?.type === 'checklist') {
       expect(w.items).toHaveLength(8)
-      expect(w.items[0]).toEqual({ name: 'a0', doing: 'x', status: 'running' })
+      expect(w.items[0]).toEqual({ text: 's0', state: 'todo' })
     }
   })
 
   test('falls back on unknown enum values', () => {
-    expect(
-      validateWidget({ type: 'agents', items: [{ name: 'a', status: 'sleeping' }] }),
-    ).toEqual({ type: 'agents', items: [{ name: 'a', doing: '', status: 'idle' }] })
     expect(validateWidget({ type: 'callout', tone: 'loud', text: 'hi' })).toEqual({
       type: 'callout',
       tone: 'info',
@@ -123,7 +122,7 @@ describe('validateWidget', () => {
   })
 
   test('drops widgets with nothing to show', () => {
-    expect(validateWidget({ type: 'agents', items: [] })).toBeNull()
+    expect(validateWidget({ type: 'checklist', items: [] })).toBeNull()
     expect(validateWidget({ type: 'callout', text: '' })).toBeNull()
     expect(validateWidget({ type: 'summary' })).toBeNull()
     expect(validateWidget({ type: 'kv' })).toBeNull()
@@ -152,19 +151,31 @@ describe('parseGenReply', () => {
   })
 })
 
-test('an agents item keeps the id the model gave; an empty id is left out', () => {
-  const w = validateWidget({
-    type: 'agents',
-    items: [
-      { id: 'ab12', name: 'Build', doing: 'x', status: 'running' },
-      { id: '', name: 'Test', doing: 'y', status: 'done' },
-    ],
+test('an agents widget is dropped: Claude Code shows the subagents', () => {
+  expect(validateWidget({ type: 'agents', items: [{ id: 'ab12', name: 'Build', doing: 'x', status: 'running' }] })).toBeNull()
+  expect(validateGen({ widgets: [{ type: 'agents', items: [{ name: 'a' }] }, { type: 'callout', text: 'hi' }] })?.widgets).toEqual([
+    { type: 'callout', tone: 'info', text: 'hi' },
+  ])
+})
+
+test('confidence: a level and a reason of 8 words; a bare level counts; else null', () => {
+  expect(validateGen({ confidence: { level: 'HIGH', reason: 'tests pass, steady pace' } })?.confidence).toEqual({
+    level: 'high',
+    reason: 'tests pass, steady pace',
   })
-  expect(w).toEqual({
-    type: 'agents',
-    items: [
-      { id: 'ab12', name: 'Build', doing: 'x', status: 'running' },
-      { name: 'Test', doing: 'y', status: 'done' },
-    ],
+  expect(validateGen({ confidence: { level: 'low', reason: 'one two three four five six seven eight nine ten' } })?.confidence).toEqual({
+    level: 'low',
+    reason: 'one two three four five six seven eight',
   })
+  expect(validateGen({ confidence: 'med' })?.confidence).toEqual({ level: 'medium', reason: '' })
+  expect(validateGen({ confidence: { level: 'sure' } })?.confidence).toBeNull()
+  expect(validateGen({})?.confidence).toBeNull()
+})
+
+test('decisions: at most 3, each cut to 8 words, empty ones dropped', () => {
+  const gen = validateGen({
+    decisions: ['chose SQLite over Postgres', '', 'skipped the flaky e2e test for now because it hangs often', 'a', 'b', 7],
+  })
+  expect(gen?.decisions).toEqual(['chose SQLite over Postgres', 'skipped the flaky e2e test for now because', 'a'])
+  expect(validateGen({ decisions: 'not a list' })?.decisions).toEqual([])
 })

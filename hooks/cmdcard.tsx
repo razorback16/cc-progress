@@ -14,6 +14,7 @@ type CardDollar = Pick<EngineInterface, 'state' | 'ui'>
 type CardEvent = Parameters<EngineInterface['ui']['resolve']>[0]
 
 export type CommandsCardOptions = {
+  /** The most command lines the card grows to (the `maxCommandRows` option; 3 at the least). */
   maxRows: number
   /** The pane width in columns (e.props.bodyColumns). */
   columns: number
@@ -23,6 +24,25 @@ export type CommandsCardOptions = {
 
 /** The card and the rows it takes in the pane. */
 export type CommandsCard = { tree: RenderElement; rows: number }
+
+/** The command lines the card always has. */
+export const MIN_COMMAND_LINES = 3
+
+/**
+ * The card as the pane sizes it: at least `minRows` rows (3 command lines),
+ * at most `maxRows`; `build(rows)` draws it at a height in that range.
+ */
+export type ElasticCommandsCard = { minRows: number; maxRows: number; build: (rows: number) => CommandsCard }
+
+/**
+ * The command lines the card can fill: the running and the finished
+ * commands it holds, at least 3, at most `maxLines`.
+ */
+export const commandLinesWanted = (running: number, done: number, maxLines: number): number => {
+  const max = Math.max(MIN_COMMAND_LINES, maxLines)
+
+  return Math.min(max, Math.max(MIN_COMMAND_LINES, running + done))
+}
 
 /** The running rows the card draws: youngest first, at most `maxRows` (one at the least). */
 export const shownCommands = (rows: readonly CommandRow[], maxRows: number): CommandRow[] =>
@@ -37,12 +57,51 @@ export const shownCommands = (rows: readonly CommandRow[], maxRows: number): Com
  */
 export const commandsCardRows = (maxRows: number): number => 3 + Math.max(1, maxRows)
 
-/** What fills the slots: the running rows, how many more run, then the newest finished ones. */
-export type CardSlots = { running: CommandRow[]; hidden: number; done: DoneCommand[] }
+/**
+ * One finished line: back-to-back runs of the same command text in one
+ * line. `last` is the newest run (its time, duration and exit code show),
+ * `count` the runs, `failed` how many of them failed.
+ */
+export type DoneGroup = { last: DoneCommand; count: number; failed: number }
+
+/** The text that says two finished runs are the same command (the label for old entries). */
+const runKey = (d: DoneCommand): string => d.command ?? d.label
+
+/**
+ * The finished commands (newest first) as lines: runs next to each other
+ * with the same command text are one line. Only neighbours merge: A, A, B, A
+ * gives A ×2, B, A.
+ */
+export const groupDone = (done: readonly DoneCommand[]): DoneGroup[] => {
+  const groups: DoneGroup[] = []
+  for (const d of done) {
+    const held = groups.at(-1)
+    const isFailed = d.status === 'failed' ? 1 : 0
+    if (held !== undefined && runKey(held.last) === runKey(d)) {
+      held.count += 1
+      held.failed += isFailed
+    } else {
+      groups.push({ last: d, count: 1, failed: isFailed })
+    }
+  }
+
+  return groups
+}
+
+/** The finished lines the card can show: the commands that do not still run, merged (groupDone). */
+export const doneGroups = (rows: readonly CommandRow[], recent: readonly DoneCommand[]): DoneGroup[] => {
+  const live = new Set(rows.map(r => r.toolUseId))
+
+  return groupDone(recent.filter(d => !live.has(d.toolUseId)))
+}
+
+/** What fills the slots: the running rows, how many more run, then the newest finished lines. */
+export type CardSlots = { running: CommandRow[]; hidden: number; done: DoneGroup[] }
 
 /**
  * The running rows first (youngest first, at most `maxRows`); the free slots
- * take the newest finished commands that do not still run.
+ * take the newest finished lines (groupDone) of commands that do not still
+ * run. A running command never merges with a finished one.
  */
 export const cardSlots = (
   rows: readonly CommandRow[],
@@ -51,19 +110,29 @@ export const cardSlots = (
 ): CardSlots => {
   const max = Math.max(1, maxRows)
   const running = rows.length === 0 ? [] : shownCommands(rows, max)
-  const live = new Set(rows.map(r => r.toolUseId))
-  const done = recent.filter(d => !live.has(d.toolUseId)).slice(0, max - running.length)
+  const done = doneGroups(rows, recent).slice(0, max - running.length)
 
   return { running, hidden: rows.length - running.length, done }
 }
 
-/** The mark of a finished command. */
-export const doneMark = (d: DoneCommand): string => (d.status === 'failed' ? '✗' : d.status === 'done' ? '✓' : '◦')
+/** The mark of a finished line: `✗` when any run failed, else the newest run's. */
+export const doneMark = (g: DoneGroup): string =>
+  g.failed > 0 || g.last.status === 'failed' ? '✗' : g.last.status === 'done' ? '✓' : '◦'
 
-/** A finished command's result: `42s · 3m ago`, `exit 1 · 42s · 3m ago`, `ended · 42s · just now`. */
-export const doneText = (d: DoneCommand, now: number): string => {
-  const result =
-    d.status === 'failed'
+/** The run count after the name: ` ×3`, '' for one run. */
+export const countText = (g: DoneGroup): string => (g.count > 1 ? ` ×${g.count}` : '')
+
+/**
+ * A finished line's result: `42s · 3m ago`, `exit 1 · 42s · 3m ago`,
+ * `ended · 42s · just now`. Runs that did not all end the same way say how
+ * many failed (`2 failed · 41s · 2m ago`). The newest run gives the rest.
+ */
+export const doneText = (g: DoneGroup, now: number): string => {
+  const d = g.last
+  const isMixed = g.failed > 0 && g.failed < g.count
+  const result = isMixed
+    ? `${g.failed} failed`
+    : d.status === 'failed'
       ? d.exitCode !== null && d.exitCode !== 0
         ? `exit ${d.exitCode}`
         : 'failed'
@@ -134,22 +203,47 @@ export const runningTail = (
 const MIN_NAME_ROOM = 12
 
 /**
- * The card with its height in rows. It is always drawn, at the same height
- * (commandsCardRows), one line per command: the running rows first
+ * The card, elastic: the pane gives it 3 command lines at the least, and
+ * the rows that the other cards leave, up to the lines its commands fill
+ * (commandLinesWanted). At each height it is drawn as below, one line per
+ * command: the running rows first
  * (youngest first; the title says how many more run), then the newest
  * finished commands, dimmed, with their result; `No commands yet` before the
  * first one. A running row reads `▸ name  what` and, at the right edge, its
  * time text (`42% · ~1m left · 0:31`); a finished one
- * `✓ name  what · 42s · 3m ago`. A row that printed nothing for 30 s is dim.
+ * `✓ name  what · 42s · 3m ago`; back-to-back runs of the same command are
+ * one line (`✗ ls ×3  List a directory · exit 1 · 0s · 1m ago`). A row that
+ * printed nothing for 30 s is dim.
  */
 export async function renderCommandsCard(
   $: CardDollar,
   e: CardEvent,
   opts: CommandsCardOptions,
-): Promise<CommandsCard> {
+): Promise<ElasticCommandsCard> {
   const [rows, recent] = await Promise.all([readCommands($), readRecentCommands($)])
-  const { Box, Text } = $.ui.resolve(e)
-  const max = Math.max(1, opts.maxRows)
+  const els = $.ui.resolve(e)
+  // Merged runs take one line, so the card wants the merged count.
+  const wanted = commandLinesWanted(rows.length, doneGroups(rows, recent).length, opts.maxRows)
+
+  return {
+    minRows: commandsCardRows(MIN_COMMAND_LINES),
+    maxRows: commandsCardRows(wanted),
+    build: (cardRows: number) => drawCommandsCard(els, rows, recent, opts, clampLines(cardRows - 3, wanted)),
+  }
+}
+
+/** Lines within 3 and `wanted`. */
+const clampLines = (lines: number, wanted: number): number => Math.max(MIN_COMMAND_LINES, Math.min(wanted, lines))
+
+/** The card at `max` command lines (see renderCommandsCard). */
+function drawCommandsCard(
+  els: Pick<ReturnType<CardDollar['ui']['resolve']>, 'Box' | 'Text'>,
+  rows: readonly CommandRow[],
+  recent: readonly DoneCommand[],
+  opts: CommandsCardOptions,
+  max: number,
+): CommandsCard {
+  const { Box, Text } = els
   const { running, hidden, done } = cardSlots(rows, recent, max)
   const inner = Math.max(20, opts.columns - 4)
 
@@ -178,16 +272,20 @@ export async function renderCommandsCard(
       </Text>
     )
   })
-  const doneLines = done.map(d => {
-    const result = doneText(d, opts.now)
-    // mark + space, then name and what, then ` · ` and the result.
-    const room = inner - 2 - 3 - width(result)
+  const doneLines = done.map(g => {
+    const d = g.last
+    const result = doneText(g, opts.now)
+    const count = countText(g)
+    // mark + space, then name (and its run count) and what, then ` · ` and the result.
+    const room = inner - 2 - width(count) - 3 - width(result)
     const fit = fitRow({ name: d.name, what: d.what }, room)
+    const mark = doneMark(g)
 
     return (
       <Text dimColor wrap="truncate-end">
-        <Text color={d.status === 'failed' ? 'error' : d.status === 'done' ? 'success' : undefined}>{doneMark(d)}</Text>{' '}
+        <Text color={mark === '✗' ? 'error' : mark === '✓' ? 'success' : undefined}>{mark}</Text>{' '}
         {fit.name}
+        {count}
         {fit.what !== '' && `  ${fit.what}`}
         {` · ${result}`}
       </Text>

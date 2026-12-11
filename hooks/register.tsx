@@ -9,6 +9,7 @@ import type {
 } from '../types'
 import { cmdEnd, cmdGone, cmdStart, pollCommands } from './cmdbars'
 import { renderCommandsCard } from './cmdcard'
+import { noteToolStart } from './outlook'
 import { configureRecipes } from './recipes'
 import {
   MAIN_AGENT,
@@ -97,7 +98,7 @@ export const readOptions = (raw: Readonly<Record<string, unknown>>): ProgressOpt
   cadenceSeconds: clampCadence(raw.cadenceSeconds, 60),
   trigger: pick(raw.trigger, TRIGGERS, 'tool'),
   paneColumns: Math.round(clamp(numberOr(raw.paneColumns, 56), 24, 120)),
-  maxCommandRows: Math.round(clamp(numberOr(raw.maxCommandRows, 3), 1, 10)),
+  maxCommandRows: Math.round(clamp(numberOr(raw.maxCommandRows, 10), 3, 20)),
   progressHint: typeof raw.progressHint === 'boolean' ? raw.progressHint : raw.progressHint !== 'false',
   commandModel: pick(raw.commandModel, COMMAND_MODELS, 'haiku'),
   recipeDailyLimit: Math.round(clamp(numberOr(raw.recipeDailyLimit, 0), 0, 1_000_000)),
@@ -739,6 +740,7 @@ export const register: Register = (on, options) => {
     if (e.tool.startsWith(TOOL_PREFIX)) return next(e)
     try {
       await collectToolStart($, e)
+      await noteToolStart($, e as Parameters<typeof noteToolStart>[1])
       // The store namespace and the daily cap are set before the first recipe read.
       if (e.tool === 'Bash') await configureRecipes($, { dailyLimit: opts.recipeDailyLimit, now: await $.clock.now() })
       await cmdStart($, e, { commandModel: opts.commandModel })
@@ -914,7 +916,7 @@ export const register: Register = (on, options) => {
       now,
     })
 
-    // The card is always drawn, at the fixed height it gives.
+    // The card is always drawn: 3 command lines, and the rows the other cards leave.
     return renderPane($, e, [card], { paneColumns: opts.paneColumns })
   })
 }

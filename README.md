@@ -1,43 +1,57 @@
 # cc-progress
 
-A live progress dashboard for long Claude Code tasks. The mod adds a pane beside the chat that shows what each agent does, what is complete, how much time and usage remain, and when the task will finish.
+A live progress dashboard for long Claude Code tasks. The mod adds a pane beside the chat that shows what runs, what is complete, where the task may be stuck, how much time and usage remain, and when the task will finish.
 
 - **Live stats** update every second from engine data. They cost nothing.
-- **A progress view** updates at a cadence. A small model call (haiku, sonnet or opus) reads a snapshot of the session and writes typed widgets (headline, phase, percent, checklist, timeline, callouts). The pane draws them.
+- **A progress view** updates at a cadence. A small model call (haiku, sonnet or opus) reads a snapshot of the session and writes typed widgets (headline, phase, percent, confidence, decisions, checklist, timeline, callouts). The pane draws them.
 - **Command rows** show each running Bash command: a short name, what it does, and its time (percent, time left, elapsed).
 
 <!-- Screenshot placeholders: add docs/screenshot-dock.png (the pane docked on the right in the fullscreen layout) and docs/screenshot-final.png (the final summary), then link them here. -->
 
 ## Features
 
-**Each fact in one card.** The pane never shows the same fact twice. The Session card has the goal, the headline, elapsed time, ETA, cost, context, limits, tokens, files and the tool-call count. The Commands card has every shell command, its name, what it does and its time. The Team card has each agent's status, task, elapsed time and tokens. The model's widgets add only what these cards do not show.
+**Each fact in one card.** The pane never shows the same fact twice. The Session card has the goal, the headline, elapsed time, cost, context, limits, tokens, files and the tool-call count. The Outlook card has the overall percent, the ETA, the phases with their times, the model's confidence and decisions, and the alerts (repeated failures, loops, a stall, risky actions). The Commands card has every shell command, its name, what it does and its time. Claude Code itself shows the subagents, so the pane has no agent list. The model's widgets add only what these cards do not show.
 
 **Session card (live, each second)**
 
-- Goal, the model's headline (one line), and the progress percent bar with the phase on the same line. The phase is not shown while the Plan card shows an active step, or when it says the same as the meter label (`done`) or the headline. In a final view the title is `Complete`
-- Elapsed time, and an ETA (a blend of the task-list completion rate and the model estimate)
-- Session cost in USD, and the context window fill
+- Goal and the model's headline (one line). In a final view the title is `Complete`
+- Elapsed time and the session cost in USD on one line, and the context window fill
 - 5-hour and 7-day usage limits on one line, with the reset countdowns and a projection to the 5-hour limit
 - Tokens: total, burn rate per minute and a sparkline
 - Files changed, with added and removed lines, and the tracker's own cost (calls, USD) on the same line
-- Tool-call activity and errors
-- The card is kept tight (8 lines) and its height does not change during a run, so the generated cards get the most rows
+- The tool-call count on the right of the title
+- The progress percent, the phase and the ETA are in the Outlook card, not here
+- The card is kept tight (7 lines) and its height does not change during a run
 
-**Team card** (always shown)
+**Outlook card** (always shown, between Session and Commands)
 
-- One line per agent: `● <name>  <task>` and, dim on the right, its elapsed time and tokens (`0:42 · 41k`). The dot colour is the status. A done agent shows `✓ <name>  <task>  <run time>`, dim (`✗` when it failed). The `main` row has no elapsed time (the Session card has it), and shows its tokens only when subagents exist
-- The task text says what the agent works on. It is never a shell command, a command's recipe name or what (the Commands card shows them), the agent's name again, or the headline. The source, in this order: the model's text for the agent; the Agent call's description, when it is more than the name; while the agent runs, its current tool when no other card shows it (`Edit hooks/render.tsx`, `Search for "token"`, `Fetch example.com`, `Start a subagent`; never Bash); its last finished job (a leading `Completed.` is dropped, and a done agent shows no last job in a final view with a summary, because the summary's done list has the results); else nothing
-- The rows (which agents, and their status) always come from the live agent data, so the list matches what really runs. A new subagent shows at the next draw, not at the next model view. The order is: running, then waiting, then idle, then done or failed. `main` shows while it works, or when it is the only agent. A subagent whose name is not known yet shows its type, not its id
-- The tracker model's `agents` widget only gives the text of each row. The mod matches a model item to a live agent by its id, else by a name that only one live agent has. When there is no match, or the model's status for the agent is not the live status, the row uses the next source in the list above. An agent that is not in the live data is not shown. With only `main`, the card is one line
-- The card keeps one height during a run: one line for each known agent, at most 6 (more agents show as `+N more`). It is made shorter only when the pane is too short
-- There is no separate live Agents card: the Team card is the agent list
+```
+Outlook                        confidence ● high · tests pass, steady pace
+▕████│██████████│███░░░░░░░░░░░░░░░░░░░░▏  58% · ETA ~15m
+ exp… build 24:00 test ▸
+⚠ npm test failed 3× in a row · exit 1 · 2m ago
+◆ git push origin main · 09:12
+◆ chose 10,000/day for API-key sessions
+```
+
+- The title line has the model's confidence on the right: `● high` (green), `◐ medium` (yellow) or `○ low` (red), and its short reason, dim. The reason is cut first when the line is narrow. Before the model gives one: `confidence —`
+- One bar for the whole task, filled by the percent, with `NN% · ETA ~m` at its end (`0% · ETA —` before any data; no ETA in a final view; `overdue` in yellow). The bar is split into the phases by their time: each phase that is done takes its real time, and the current phase takes its time so far plus the ETA. A 1-cell `│` in the border color starts each phase after the first. The filled cells of done phases take two theme tones in turn (the lighter accent, then the accent with `▓`), so each phase is its own block; the current phase is the solid accent; the rest is hollow (`░`, in the border color)
+- Under the bar, each phase's label starts under the first cell of its phase and is cut to the phase's cells: `explore 6:00`, else `explore`, else `expl…`. A phase with less than 3 columns has no label. The current phase shows `name ▸` and can use the line up to its end. The phases come from the model's `phase` field: each new phase name starts a new part, with its time
+- Attention lines, only when there are some (at most 4, one line each). Alerts come first, newest first, then the risky actions and decisions, newest first:
+  - `⚠` the same command failed 3 times in a row with the same exit code (a pass ends the streak), and the time since the last failure
+  - `⚠` the same file (and the same range, by the same agent) was read 3 times in 10 minutes with no edit of it. Paging through a file, or 3 agents that each read it once, is not a loop
+  - `⚠` no file change, no new kind of command and no finished task for 10 minutes, while tool calls go on (20 or more, the last in the past 2 minutes). A long command that printed output in the last minute stops this alert
+  - `◆` (red) a risky action from a Bash command, with its local time, for 30 minutes (the last 5 are kept): `rm -r`/`-rf`, `git push` (not `--dry-run` or `-n`), `git reset --hard`, `git clean -f`, `git branch -D`, `gh repo create`/`delete`, `npm`/`cargo`/… `publish`, a `deploy`, `terraform apply`/`destroy`, `kubectl apply`/`delete`, `kill -9`, `chmod -R`/`chown -R`, `dd of=/dev/…`, `mkfs`, and `DROP TABLE`/`TRUNCATE` in a SQL client. `rm file.txt` is not risky, and quoted text (`echo "git push"`) is never a command
+  - `◆` the model's decisions: choices it made without asking you (at most 3, 8 words each)
+- The card has no refresh timer. It grows only by its attention lines; the Commands card gives up the rows
 
 **Generated widgets** (from the tracker model, at the cadence)
 
-- `agents` (the text of the Team card rows), `checklist`, `progress`, `timeline`, `callout` (info, win, warn, risk), `kv` and `summary`
-- Before it draws them, the mod removes what another card shows: a `kv` item for elapsed time, tokens, cost, files, tool calls or agents (the Session and Team cards have them), and a callout that says the headline, the phase or a checklist step again. In a final view, the summary's done list replaces the checklist, the summary card is titled `Summary`, and its one-line text is not shown (the headline is the verdict)
-- The pane gives all the rows below the Session, Commands and Team cards to these widgets, in the model's order. The model's `agents` widget goes into the Team card, so it is not shown a second time. A widget that does not fit is made shorter when it is a list (`agents`, `checklist`, `timeline`): it keeps its title and the items that fit, then a `+N more` line. A checklist keeps its active step in view, a timeline its newest items. A widget that cannot be made shorter is left out, and the widgets after it still get the rows that are left
-- Each card the model wrote shows a small dim refresh timer on the right of its title line: a pie that fills as the cadence goes by (`○ ◔ ◑ ◕`) and the time to the next view, for example `◔ 42s`. It shows `↻` while a model call runs and `● due` when the next view is due. It shows nothing when the tracker is stopped or the view is final. When the title line is too narrow, the timer is not shown. The Team card shows the timer only when a row that it shows has the model's text. The Session card and the Commands card have no timer. The footer says `next in …` only when no card shows a timer, and it does not say `final` (the Session card's title says `Complete`)
+- `checklist`, `progress` (a sub-goal only), `timeline`, `callout` (info, win, warn, risk), `kv` and `summary`. There is no agents widget: the mod drops one if the model writes it
+- The reply also has `confidence` (`{ "level": "high" | "medium" | "low", "reason": "…" }`, the reason 8 words at most) and `decisions` (at most 3, 8 words each) for the Outlook card. The prompt tells the model not to repeat the confidence, the decisions, the risky actions or the timeline in a widget
+- Before it draws them, the mod removes what another card shows: a `kv` item for elapsed time, tokens, cost, files, tool calls, agents, progress, the ETA, the confidence, the phase or decisions (the Session and Outlook cards have them), a `progress` widget that says the overall percent again, and a callout that says the headline, the phase, a checklist step or a decision again. In a final view, the summary's done list replaces the checklist, the summary card is titled `Summary`, and its one-line text is not shown (the headline is the verdict)
+- The pane gives the rows below the Session and Outlook cards and the smallest Commands card (3 command lines) to these widgets, in the model's order. A widget that does not fit is made shorter when it is a list (`checklist`, `timeline`): it keeps its title and the items that fit, then a `+N more` line. A checklist keeps its active step in view, a timeline its newest items. A widget that cannot be made shorter is left out, and the widgets after it still get the rows that are left
+- Each card the model wrote shows a small dim refresh timer on the right of its title line: a pie that fills as the cadence goes by (`○ ◔ ◑ ◕`) and the time to the next view, for example `◔ 42s`. It shows `↻` while a model call runs and `● due` when the next view is due. It shows nothing when the tracker is stopped or the view is final. When the title line is too narrow, the timer is not shown. The Session, Outlook and Commands cards have no timer. The footer says `next in …` only when no card shows a timer, and it does not say `final` (the Session card's title says `Complete`)
 - The mod validates the reply: it drops unknown widgets and clamps lists and text. A bad reply keeps the last good view
 
 **Commands card** (live, each second, always shown)
@@ -56,9 +70,10 @@ A live progress dashboard for long Claude Code tasks. The mod adds a pane beside
 - Each row is one line. `what` gets all the free width and is cut with `…` only at the real edge (it is dropped under 3 columns), then the name is cut. On a narrow line the time text gets shorter: first without the time left, then only the percent (or the elapsed time)
 - Rows show no agent names or ids
 - A row that printed nothing for 30 s is dim
-- When fewer than `maxCommandRows` commands run, the free lines show the most recent finished commands of this run (newest first, dim): `✓` done or `✗` failed (with the exit code when it is known), name, what, the duration and the time since the end, for example `✓ pytest  Run auth unit tests · 42s · 3m ago`. `◦ … ended` is a command that stopped before the mod saw its result. Before the first command, the card shows `No commands yet`
+- When fewer commands run than the card has lines, the free lines show the most recent finished commands of this run (newest first, dim): `✓` done or `✗` failed (with the exit code when it is known), name, what, the duration and the time since the end, for example `✓ pytest  Run auth unit tests · 42s · 3m ago`. `◦ … ended` is a command that stopped before the mod saw its result. Before the first command, the card shows `No commands yet`
+- Back-to-back finished runs of the exact same command text are one line, with the run count after the name: `✗ ls ×3  List a directory · exit 1 · 0s · 1m ago`. The newest run gives the exit code, the duration and the time. When some of the runs failed and some did not, the line shows `✗` and how many failed: `✗ npm test ×3  Run the tests · 2 failed · 41s · 2m ago`. Only neighbours merge (A, A, B, A gives A ×2, B, A), and a running command never merges with finished ones. The merged lines are what the card counts when it grows. The mod keeps the last 40 finished commands, and the duration history still has every run
 - A fast command is logged too: when its recipe arrives after the command ended, the finished line gets the name and what
-- The card always has the same height: its title line and `maxCommandRows` lines. Free lines stay blank at the end. When more commands run than the card shows, the title says so (`5 running · +2`)
+- The card is elastic. It always has at least 3 command lines. The other cards get the rows first (Session, Outlook, then the generated widgets); the Commands card then grows into the rows that are left, up to `maxCommandRows` lines or the lines it has to show (running commands first, then the recent finished ones). It never takes rows from a generated widget, and a widget is made shorter or left out only when even 3 command lines do not fit. With the same commands and the same pane, the height does not change from one draw to the next. Free lines stay blank at the end. When more commands run than the card shows, the title says so (`5 running · +2`)
 - Progress source, in this order: the command's recipe (see below); a parsed `NN%`, `n/m` or `n of m` in the output; an estimate from the history of the same command (the median of its last 7 runs); else the elapsed time only
 - A row leaves the running list when its command ends. The mod also removes a row that lost its end, and logs it as `◦ … ended`:
   - when the shell that runs its command has stopped. The mod finds the shell's pid by its `eval '<command>'` argument: from the process that has the row's output file open for writing (`lsof`, any fd), else from `ps -A`. It keeps the pid on the row and checks it with `ps -p` each 10 s. The row ends 3 s after the pid is gone. A command that sends its own output to a different file stays while its shell runs
@@ -126,7 +141,7 @@ Set these values in `/plugin` (the plugin's options) or with `claude plugin inst
 | `cadenceSeconds` | `60` | 15 or more | Seconds between tracker updates. An update is skipped when nothing changed |
 | `trigger` | `tool` | `tool`, `auto`, `both` | How the tracker starts (see Usage) |
 | `paneColumns` | `56` | 24 to 120 | The pane width in compact mode |
-| `maxCommandRows` | `3` | 1 to 10 | The number of command lines in the Commands card (its fixed height); more running commands show as `+N` in its title |
+| `maxCommandRows` | `10` | 3 to 20 | The most command lines the Commands card grows to when the pane has free rows (it always has 3); more running commands show as `+N` in its title |
 | `progressHint` | `true` | `true`, `false` | Adds a prompt section that asks the model to keep command progress visible |
 | `commandModel` | `haiku` | `haiku`, `sonnet`, `opus`, `off` | The model that writes the name, what and progress rule of each new command (see Command recipes). `off` makes no calls: rows show the program the command runs and the generic progress parser |
 | `recipeDailyLimit` | `0` | `0` or more | The most command recipe calls each day. `0`: by your plan (see Command recipes). A number above 0 is used instead |
@@ -173,8 +188,8 @@ A `/clear` ends the run and resets the pane values. Type `/progress start` to st
 ## Layout
 
 - In the **fullscreen layout**, the pane docks on the right of the transcript. The engine limits a docked pane to 45% of the terminal width; `wide` uses all of that.
-- The cards are stacked with no blank line between them (their borders keep them apart): Session, Commands and Team first, each at a fixed height for the run, then the generated cards in the rows that are left.
-- On the **main screen** (the normal layout), the pane shows inline above the prompt, in a compact form: a short Session card, the Commands card and the Team card (made shorter when it does not fit) come first, then the generated cards that fit. The mod shows a one-time hint about the fullscreen layout. To get it, start Claude Code with `CLAUDE_CODE_NO_FLICKER=1` (tmux uses the main screen by default).
+- The cards are stacked with no blank line between them (their borders keep them apart): Session and Outlook first, then the Commands card, then the generated cards. The Commands card grows into the rows that the other cards leave (see above).
+- On the **main screen** (the normal layout), the pane shows inline above the prompt, in a compact form: a short Session card, the Outlook card and the Commands card come first, then the generated cards that fit. The mod shows a one-time hint about the fullscreen layout. To get it, start Claude Code with `CLAUDE_CODE_NO_FLICKER=1` (tmux uses the main screen by default).
 - When the mod opens the pane by itself, the engine places it only on a wide terminal (144 columns, or 110 after you opened it once). If the pane waits, type `/progress open`.
 - The engine has no left dock and no full-screen pane, so the mod cannot show the dashboard there.
 

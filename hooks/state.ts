@@ -14,6 +14,7 @@ import type {
   TokenLedger,
   TrackerState,
   UsageSnapshot,
+  WatchState,
 } from '../types'
 
 // The engine's loader scans each file for the values it reads and writes: a
@@ -73,8 +74,11 @@ export const initialCommands: CommandRow[] = []
 
 export const initialRecentCommands: DoneCommand[] = []
 
-/** The most finished commands kept: the largest `maxCommandRows`. */
-export const MAX_RECENT_COMMANDS = 10
+/**
+ * The most finished commands kept: twice the largest `maxCommandRows` (20),
+ * so the card still fills when back-to-back runs merge into one line.
+ */
+export const MAX_RECENT_COMMANDS = 40
 
 export const initialUsage: UsageSnapshot = {
   updatedAt: null,
@@ -110,6 +114,16 @@ export const initialGen: GenState = {
   nextAt: null,
   isFinal: false,
   selfCost: { calls: 0, tokens: zeroTokens(), usd: 0 },
+  phaseLog: [],
+}
+
+export const initialWatch: WatchState = {
+  fails: {},
+  reads: {},
+  kinds: [],
+  progressAt: null,
+  callsAtProgress: 0,
+  risky: [],
 }
 
 /** What a read or an update needs of `$`. */
@@ -153,8 +167,10 @@ const forecastAtom = atom({ plugin: 'cc-progress', key: 'forecast' } as const, i
 })
 
 const genAtom = atom({ plugin: 'cc-progress', key: 'gen' } as const, initialGen, {
-  shape: 'gen-2',
+  shape: 'gen-3',
 })
+
+const watchAtom = atom({ plugin: 'cc-progress', key: 'watch' } as const, initialWatch, { shape: 'watch-1' })
 
 const commandsAtom = atom({ plugin: 'cc-progress', key: 'commands' } as const, initialCommands, {
   shape: 'commands-3',
@@ -167,6 +183,14 @@ const recentCommandsAtom = atom(
 )
 
 // ---------------------------------------------------------------- accessors
+
+export function readWatch($: StateDollar): Promise<WatchState> {
+  return read($, watchAtom)
+}
+
+export function updateWatch($: StateDollar, fn: (value: WatchState) => WatchState): Promise<WatchState> {
+  return update($, watchAtom, fn)
+}
 
 export function readTracker($: StateDollar): Promise<TrackerState> {
   return read($, trackerAtom)
@@ -342,6 +366,7 @@ export async function resetRunState($: StateDollar, opts?: { keepTasks?: boolean
     update($, forecastAtom, () => initialForecast),
     update($, genAtom, () => initialGen),
     update($, recentCommandsAtom, () => initialRecentCommands),
+    update($, watchAtom, () => initialWatch),
   ])
 }
 

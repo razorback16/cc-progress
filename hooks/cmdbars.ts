@@ -10,6 +10,7 @@ import type { CommandModel, CommandRow, DoneCommand } from '../types'
 
 import { clamp, oneLine, truncate } from './format'
 import { commandKey, firstTwoWords, isCompoundKey, lastLine, linesOf, normalizeCommand } from './cmdnorm'
+import { noteCommandEnd } from './outlook'
 import {
   cachedRecipe,
   describeBusy,
@@ -735,6 +736,7 @@ export async function cmdEnd(
         toolUseId: id,
         agentId: held?.agentId ?? e.agentId ?? 'main',
         label: held?.label ?? labelFor(command, 40),
+        command: held?.command ?? command,
         name: recipe?.name ?? held?.name ?? fallbackLabel(command).name,
         what: recipe?.what ?? held?.what ?? '',
         startedAt: held?.startedAt ?? list.find(d => d.toolUseId === id)?.startedAt ?? endedAt,
@@ -743,6 +745,13 @@ export async function cmdEnd(
         exitCode: exitCodeOf(result, failed),
       }),
     )
+    // A command that keeps failing the same way is an Outlook alert.
+    await noteCommandEnd($, command, {
+      name: recipe?.name ?? held?.name ?? fallbackLabel(command).name,
+      failed,
+      exitCode: exitCodeOf(result, failed),
+      at: endedAt,
+    })
     if (held !== undefined) {
       if (held.outputFile !== null) retiredFiles.add(held.outputFile)
       await settleRun($, id, endedAt)
@@ -789,6 +798,7 @@ const endedEntry = (r: CommandRow, endedAt: number): DoneCommand => ({
   toolUseId: r.toolUseId,
   agentId: r.agentId,
   label: r.label,
+  command: r.command,
   name: r.name,
   what: r.what,
   startedAt: r.startedAt,

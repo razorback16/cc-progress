@@ -1,5 +1,6 @@
 // The Pane's drawing (plan §7): airy cards, each a round-bordered Box with a
-// title line. register.tsx hooks
+// title line, top down: Session, Outlook, Commands, the model's cards, the
+// footer. register.tsx hooks
 //   on('ui.render', { component: 'Pane', requestId: PANE_ID },
 //      ($, e) => renderPane($, e, extraCards, { paneColumns }))
 // Every value comes through the state.ts accessors, so each read subscribes
@@ -15,8 +16,6 @@ import type {
 } from 'claude-code'
 
 import type {
-  AgentRow,
-  AgentRowStatus,
   CommandRow,
   AgentTable,
   ActivityLedger,
@@ -35,9 +34,10 @@ import type {
   TokenLedger,
   TrackerState,
   UsageSnapshot,
+  WatchState,
   Widget,
-  AgentsWidget,
   ProgressWidget,
+  ConfidenceLevel,
 } from '../types'
 
 import {
@@ -53,7 +53,7 @@ import {
   truncate,
 } from './format'
 import {
-  initialGen,
+  initialWatch,
   readActivity,
   readAgents,
   readCommands,
@@ -65,8 +65,11 @@ import {
   readTokens,
   readTracker,
   readUsage,
+  readWatch,
   updateTracker,
 } from './state'
+import { attentionLines, barRuns, phaseLabels, phaseSpans } from './outlook'
+import type { Attention, BarTone } from './outlook'
 import { STALE_CLAIM_MS } from './tracker'
 
 /** The pane's id: `$.ui.open({ id: PANE_ID })` and the render matcher's `requestId`. */
@@ -106,7 +109,14 @@ export type PaneElements = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button'>
  * A card another module built (the Commands card): the tree alone, or the
  * tree with its height in rows for the fitting (EXTRA_CARD_ROWS when absent).
  */
-export type ExtraCard = RenderElement | { tree: RenderElement; rows: number }
+export type ExtraCard = RenderElement | { tree: RenderElement; rows: number } | ElasticCard
+
+/**
+ * A card the pane sizes (the Commands card): at least `minRows`, at most
+ * `maxRows`; it gets the rows the other cards leave, and `build(rows)`
+ * draws it at that height.
+ */
+export type ElasticCard = { minRows: number; maxRows: number; build: (rows: number) => { tree: RenderElement; rows: number } }
 
 export type RenderOptions = {
   /** The compact pane's columns: the `paneColumns` option. */
@@ -128,8 +138,10 @@ export type PaneData = {
   usage: UsageSnapshot
   forecast: Forecast
   gen: GenState
-  /** The running commands (the Commands card shows them; the Team card does not repeat them). */
+  /** The running commands (the Outlook card's stall check reads their output times). */
   commands?: CommandRow[]
+  /** What the Outlook card's alerts read. */
+  watch?: WatchState
 }
 
 /** The size of the room a draw has. */
@@ -147,23 +159,6 @@ export type PaneFrame = {
 
 /** Tokens a ledger counts as spent: cache reads left out, as the buckets do. */
 export const tokenSum = (t: TokenCounts): number => t.input + t.output + t.cacheWrite
-
-export type Glyph = { glyph: string; color?: string; dim: boolean }
-
-/** The status mark of a model-written agent item. */
-export const genStatusGlyph = (status: AgentsWidget['items'][number]['status']): Glyph => {
-  switch (status) {
-    case 'running':
-      return { glyph: '●', color: 'success', dim: false }
-    case 'done':
-      return { glyph: '✓', dim: false }
-    case 'blocked':
-      return { glyph: '✗', color: 'error', dim: false }
-    case 'idle':
-    default:
-      return { glyph: '◌', dim: true }
-  }
-}
 
 /** The pie steps of the refresh mark, by the part of the cadence gone. */
 export const REFRESH_PIES = ['○', '◔', '◑', '◕'] as const
@@ -192,247 +187,8 @@ export const refreshMark = (
   return `${pie} ${formatDuration(left)}`
 }
 
-/** The most lines the Team card reserves; more agents fold into `+N more`. */
-export const TEAM_CAP = 6
-
-/** The model's status word for a live agent status. */
-const teamStatus = (status: AgentRowStatus): AgentsWidget['items'][number]['status'] => {
-  switch (status) {
-    case 'running':
-    case 'waiting':
-      return 'running'
-    case 'completed':
-      return 'done'
-    case 'failed':
-    case 'killed':
-      return 'blocked'
-    default:
-      return 'idle'
-  }
-}
-
-/** The group of a live status in the Team card: running, then waiting, then idle, then done or failed. */
-const statusRank = (status: AgentRowStatus): number =>
-  status === 'running' ? 0 : status === 'waiting' || status === 'pending' ? 1 : status === 'idle' ? 2 : 3
-
-/**
- * The agents the Team card lists, in order: running first, then waiting,
- * then idle, then done or failed; in a group "main" first, then by startedAt
- * (unknown last), then id. "main" is listed while it works (running or
- * waiting) or when it is the only agent.
- */
-const agentOrder = (agents: AgentTable): AgentRow[] => {
-  const all = Object.values(agents)
-  const isBusy = (a: AgentRow) => a.status === 'running' || a.status === 'waiting'
-  const rows = all.length <= 1 ? all : all.filter(a => a.id !== 'main' || isBusy(a))
-
-  return rows.sort((a, b) => {
-    const ra = statusRank(a.status)
-    const rb = statusRank(b.status)
-    if (ra !== rb) return ra - rb
-    if (a.id === 'main' || b.id === 'main') return a.id === 'main' ? -1 : 1
-    const sa = a.startedAt ?? Number.POSITIVE_INFINITY
-    const sb = b.startedAt ?? Number.POSITIVE_INFINITY
-    if (sa !== sb) return sa < sb ? -1 : 1
-
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
-}
-
-/** The name a live agent shows: its description; its type while only its id is known. */
-const agentName = (a: AgentRow): string =>
-  a.name !== '' && (a.name !== a.id || a.id === 'main') ? a.name : a.type !== '' ? a.type : 'agent'
-
-/** A path's last two parts: `hooks/render.tsx`. */
-const shortPath = (path: string): string => path.split('/').filter(p => p !== '').slice(-2).join('/')
-
-/**
- * A live tool label (collectors' toolLabel) as the Team card says it, or ''
- * for a fact another card shows or a tool it does not know. Only file work
- * (`Edit hooks/render.tsx`), searches (`Search for "token"`), web reads
- * (`Fetch example.com`) and spawning (`Start a subagent`; the subagents are
- * rows of their own) show. Bash shows nothing: the Commands card has each
- * command, its recipe name and what. A task (TaskCreate) is the Plan card's.
- */
-export const teamActivity = (label: string): string => {
-  const m = /^(\S+)(?::)?(?: (.*))?$/.exec(oneLine(label))
-  if (m === null) return ''
-  const tool = m[1] as string
-  const rest = (m[2] ?? '').trim()
-  switch (tool) {
-    case 'Edit':
-    case 'MultiEdit':
-    case 'Write':
-    case 'Read':
-    case 'NotebookEdit':
-      return rest === '' ? '' : `${tool === 'MultiEdit' ? 'Edit' : tool} ${shortPath(rest)}`
-    case 'Grep':
-    case 'Glob':
-      return rest === '' ? '' : `Search for ${rest}`
-    case 'WebFetch': {
-      const host = /^[a-z]+:\/\/([^/\s]+)/i.exec(rest)?.[1] ?? ''
-      return host === '' ? '' : `Fetch ${host}`
-    }
-    case 'WebSearch':
-      return rest === '' ? '' : `Search the web for "${rest}"`
-    case 'Agent':
-    case 'Agent:':
-      return 'Start a subagent'
-    default:
-      return ''
-  }
-}
-
-/**
- * True when `text` says a fact another card shows: a running command's text
- * (or a Bash tool label), its recipe name or what (Commands card), or the
- * Session headline. Compared as match keys; a command text inside it counts.
- */
-const isShownElsewhere = (text: string, commands: readonly CommandRow[], headline: string): boolean => {
-  const key = matchKey(text)
-  if (key === '' || /^(bash\b|\$ )/.test(key)) return true
-  if (headline !== '' && key === matchKey(headline)) return true
-
-  return commands.some(c => {
-    const cmd = matchKey(c.command).slice(0, 40)
-    return (
-      (cmd.length >= 4 && key.includes(cmd)) ||
-      (c.what !== '' && key === matchKey(c.what)) ||
-      (c.name !== '' && key === matchKey(c.name))
-    )
-  })
-}
-
 /** One line of text as a match key: one line, trimmed, lower case, no trailing `…`. */
 const matchKey = (text: string): string => oneLine(text).trim().replace(/…$/, '').trim().toLowerCase()
-
-type ModelItem = AgentsWidget['items'][number]
-
-/**
- * The model's item for each live agent, by agent id. Strict: an item with an
- * `id` matches only the agent with that exact id; an item without one matches
- * by name (or id) only when exactly one live agent has it (the snapshot cuts
- * names to 80 chars, so the cut name counts too). Each item matches at most
- * one agent, and each agent takes the first item that matches it. An item
- * that matches no live agent is dropped.
- */
-export const matchModelItems = (items: readonly ModelItem[], agents: readonly AgentRow[]): Map<string, ModelItem> => {
-  const out = new Map<string, ModelItem>()
-  const keysOf = (a: AgentRow) => new Set([matchKey(a.name), matchKey(truncate(oneLine(a.name), 80)), matchKey(a.id)])
-  for (const item of items) {
-    const id = item.id?.trim() ?? ''
-    let found: AgentRow | undefined
-    if (id !== '') {
-      found = agents.find(a => a.id === id)
-    } else {
-      const key = matchKey(item.name)
-      const hits = key === '' ? [] : agents.filter(a => keysOf(a).has(key))
-      found = hits.length === 1 ? hits[0] : undefined
-    }
-    if (found !== undefined && !out.has(found.id)) out.set(found.id, item)
-  }
-
-  return out
-}
-
-/** The Team card's rows, which of them show the model's text, and the dim text on the right of each. */
-export type TeamRows = { widget: AgentsWidget; fromModel: boolean[]; asides: string[] }
-
-const isBusyStatus = (status: AgentRowStatus): boolean => status === 'running' || status === 'waiting'
-
-/**
- * The Team card's rows. Which agents and their status always come from the
- * live agent table (agentOrder), so the list matches what really runs. Each
- * row's task text says what the agent works on, never a fact another card
- * shows (isShownElsewhere), never the agent's name. The first that is left:
- * a) the model's text for the agent (matchModelItems), while its status
- *    agrees with the live one (a text written for a running agent is old
- *    once it is done);
- * b) the Agent call's description, when it is more than the name;
- * c) while it runs, its live activity when no other card shows it
- *    (teamActivity: file work, searches, web reads; never Bash);
- * d) its last finished job (`done: …` while it runs again; a leading
- *    "Completed." dropped; none for a done agent in a final view with a
- *    summary, whose done list has the results), or nothing.
- * The dim text on the right: while it runs, its elapsed time (main: none,
- * the Session card has it) and tokens (main: only when subagents exist);
- * when done or failed, its run time. Just "main" (idle) when no agent is
- * known yet. `commands` are the rows the Commands card shows.
- */
-export const teamRows = (
-  data: Pick<PaneData, 'gen' | 'agents'> & { now?: number },
-  commands: readonly CommandRow[] = [],
-): TeamRows => {
-  const rows = agentOrder(data.agents)
-  const gen = data.gen.gen
-  const headline = gen?.headline ?? ''
-  const written = gen?.widgets.find((w): w is AgentsWidget => w.type === 'agents')
-  const matched = written === undefined ? new Map<string, ModelItem>() : matchModelItems(written.items, rows)
-  const hasSubagents = Object.keys(data.agents).some(id => id !== 'main')
-  const finalSummary = data.gen.isFinal && gen?.widgets.some(w => w.type === 'summary') === true
-  const fromModel: boolean[] = []
-  const asides: string[] = []
-  const items = rows.map(a => {
-    const status = teamStatus(a.status)
-    const name = agentName(a)
-    const usable = (text: string | undefined): text is string =>
-      text !== undefined &&
-      text !== '' &&
-      matchKey(text) !== matchKey(name) &&
-      !isShownElsewhere(text, commands, headline)
-    const model = matched.get(a.id)
-    const modelText = model !== undefined && model.status === status ? model.doing : undefined
-    const busy = isBusyStatus(a.status)
-    // The ✓ says it is done: a leading "Completed." goes. A final summary's
-    // done list says the results: a done agent's last job is not said again.
-    const lastJob = a.lastJob.replace(/^(completed|complete|done|finished|success(fully)?)\b[.:!,]?\s*/i, '')
-    const job = lastJob === '' || (!busy && finalSummary) ? '' : busy ? `done: ${lastJob}` : lastJob
-    const candidates: { text: string | undefined; isModel: boolean }[] = [
-      { text: modelText, isModel: true },
-      { text: a.description, isModel: false },
-      { text: busy ? teamActivity(a.activity) : '', isModel: false },
-      { text: job, isModel: false },
-    ]
-    const pick = candidates.find(c => usable(c.text))
-    fromModel.push(pick?.isModel === true)
-    asides.push(teamAside(a, data.now, hasSubagents))
-
-    return { name, doing: pick?.text ?? '', status }
-  })
-  if (items.length === 0) {
-    return { widget: { type: 'agents', items: [{ name: 'main', doing: '', status: 'idle' }] }, fromModel: [false], asides: [''] }
-  }
-
-  return { widget: { type: 'agents', items }, fromModel, asides }
-}
-
-/** A Team row's dim right side: `0:42 · 41k` while it runs, the run time when it is over. */
-const teamAside = (a: AgentRow, now: number | undefined, hasSubagents: boolean): string => {
-  const isMain = a.id === 'main'
-  const over = a.status === 'completed' || a.status === 'failed' || a.status === 'killed'
-  if (over) {
-    return a.startedAt !== null && a.finishedAt !== null && a.finishedAt >= a.startedAt
-      ? formatDuration(a.finishedAt - a.startedAt)
-      : ''
-  }
-  const parts: string[] = []
-  if (!isMain && now !== undefined && a.startedAt !== null) parts.push(formatDuration(Math.max(0, now - a.startedAt), 'clock'))
-  const spent = tokenSum(a.tokens)
-  if (spent > 0 && (!isMain || hasSubagents)) parts.push(formatTokens(spent))
-
-  return parts.join(' · ')
-}
-
-/** The Team card's items from the live agent data alone. */
-export const liveTeam = (agents: AgentTable): AgentsWidget => teamRows({ gen: initialGen, agents }).widget
-
-/**
- * The lines the Team card reserves: one for each agent of the run (the live
- * table only grows during a run), at least one, at most TEAM_CAP. A reply
- * with fewer items pads the rest blank; one with more folds into `+N more`.
- */
-export const teamLines = (agents: AgentTable): number =>
-  clamp(Object.keys(agents).length, 1, TEAM_CAP)
 
 /** The last `n` minutes of a bucket ring as counts, oldest first, gaps as 0. */
 export const bucketSeries = (
@@ -508,7 +264,7 @@ export type LayoutPlan = {
 
 /**
  * What fits: all the room after the fixed rows goes to the gen cards (the
- * model's view, its Team card included), in the model's order. A card that
+ * model's view), in the model's order. A card that
  * fits is drawn whole. One that does not is shrunk to the room left when its
  * smallest form fits; else it is skipped and the cards after it still get
  * their turn.
@@ -554,9 +310,9 @@ export const widgetOrder = (gen: Gen, isFinal: boolean): Widget[] => {
   return [...summaries, ...rest]
 }
 
-/** kv keys for facts the Session or Team card already shows. */
+/** kv keys for facts the Session or Outlook card already shows (or Claude Code itself: the agents). */
 const SESSION_FACT_KEYS =
-  /^(elapsed|time|duration|run ?time|tokens?|tokens used|cost|spend|files?|files changed|changed files|tool calls?|calls|agents?|subagents?|context)$/i
+  /^(elapsed|time|duration|run ?time|tokens?|tokens used|cost|spend|files?|files changed|changed files|tool calls?|calls|agents?|subagents?|context|progress|percent|complete|completion|eta|time left|remaining|confidence|phase|decisions?)$/i
 
 /** True when two texts say the same: equal match keys, or one holds the other (10 chars or more). */
 const sameFact = (a: string, b: string): boolean => {
@@ -568,16 +324,20 @@ const sameFact = (a: string, b: string): boolean => {
 }
 
 /**
- * The gen widgets the pane draws below the Team card, each fact in one card
- * (widgetOrder, the agents widget left out, as it is the Team card's text):
- * - a kv item for a fact the Session or Team card shows (elapsed, tokens,
- *   cost, files, tool calls, agents) goes; an empty kv goes;
- * - a callout that says the headline, the phase or a checklist item again goes;
+ * The gen widgets the pane draws below the Commands card, each fact in one
+ * card (widgetOrder):
+ * - a kv item for a fact the Session or Outlook card shows (elapsed, tokens,
+ *   cost, files, tool calls, agents, percent, ETA, confidence) goes; an
+ *   empty kv goes;
+ * - a progress widget that says the overall percent (within 1) goes: the
+ *   Outlook bar shows it;
+ * - a callout that says the headline, the phase, a checklist item or a
+ *   decision again goes;
  * - a final view with a summary drops the checklist (the summary's done list
  *   says it).
  */
 export const dedupeWidgets = (gen: Gen, isFinal: boolean): Widget[] => {
-  const all = widgetOrder(gen, isFinal).filter(w => w.type !== 'agents')
+  const all = widgetOrder(gen, isFinal)
   const steps = all.flatMap(w => (w.type === 'checklist' ? w.items.map(i => i.text) : []))
   const hasSummary = all.some(w => w.type === 'summary')
   const out: Widget[] = []
@@ -585,8 +345,10 @@ export const dedupeWidgets = (gen: Gen, isFinal: boolean): Widget[] => {
     if (w.type === 'kv') {
       const items = w.items.filter(i => !SESSION_FACT_KEYS.test(i.k.trim()))
       if (items.length > 0) out.push({ ...w, items })
+    } else if (w.type === 'progress') {
+      if (Math.abs(w.percent - gen.percent) > 1) out.push(w)
     } else if (w.type === 'callout') {
-      if (![gen.headline, gen.phase, ...steps].some(t => sameFact(t, w.text))) out.push(w)
+      if (![gen.headline, gen.phase, ...steps, ...gen.decisions].some(t => sameFact(t, w.text))) out.push(w)
     } else if (w.type === 'checklist' && isFinal && hasSummary) {
       continue
     } else {
@@ -602,18 +364,20 @@ const pad = (text: string, width: number): string =>
   text + ' '.repeat(Math.max(0, width - Array.from(text).length))
 
 /** Every label of the Session card's stat and meter rows. */
-export const SESSION_LABELS = ['progress', 'done', 'elapsed', 'context', 'limits', 'tokens', 'files'] as const
+export const SESSION_LABELS = ['elapsed', 'context', 'limits', 'tokens', 'files'] as const
 
 /** The label column: the longest label and at least one space after it. */
 export const LABEL = Math.max(...SESSION_LABELS.map(l => l.length)) + 1
 
-/** What the Session card says for the ETA. */
+/** What the Outlook card says for the ETA. */
 export type EtaView = {
   /** `~4m`, `overdue`, or null when there is no estimate (or the run ended). */
   text: string | null
   /** Where the estimate came from (`blend`, `tasks`, `model`); '' when none. */
   tag: string
   isOverdue: boolean
+  /** The time left in ms (0 when overdue); null when there is no estimate. */
+  leftMs: number | null
 }
 
 /**
@@ -624,21 +388,21 @@ export type EtaView = {
  */
 export const etaView = (data: Pick<PaneData, 'now' | 'tracker' | 'forecast' | 'gen'>): EtaView => {
   const { now, tracker, forecast, gen } = data
-  const none: EtaView = { text: null, tag: '', isOverdue: false }
+  const none: EtaView = { text: null, tag: '', isOverdue: false, leftMs: null }
   if (gen.isFinal || tracker.stoppedAt !== null) {
     return none
   }
   const countdown = (ms: number, tag: string): EtaView =>
     ms > 0
-      ? { text: `~${formatDuration(ms)}`, tag, isOverdue: false }
-      : { text: 'overdue', tag, isOverdue: true }
+      ? { text: `~${formatDuration(ms)}`, tag, isOverdue: false, leftMs: ms }
+      : { text: 'overdue', tag, isOverdue: true, leftMs: 0 }
   if (forecast.etaMs !== null) {
     const since = forecast.etaAt === null ? 0 : Math.max(0, now - forecast.etaAt)
 
     return countdown(forecast.etaMs - since, forecast.etaSource ?? '')
   }
   if (forecast.isOverdue) {
-    return { text: 'overdue', tag: '', isOverdue: true }
+    return { text: 'overdue', tag: '', isOverdue: true, leftMs: 0 }
   }
   const minutes = gen.gen?.etaMinutes
   if (minutes !== null && minutes !== undefined) {
@@ -653,7 +417,8 @@ export const etaView = (data: Pick<PaneData, 'now' | 'tracker' | 'forecast' | 'g
 // ---------------------------------------------------------------- $ functions
 
 /**
- * Draws the pane. `extraCards` (the Commands card) go after the Session card;
+ * Draws the pane. `extraCards` (the Commands card) go after the Session and
+ * Outlook cards;
  * `opts.paneColumns` is the compact width the toggle returns to.
  */
 export async function renderPane(
@@ -663,7 +428,7 @@ export async function renderPane(
   opts: RenderOptions = { paneColumns: 56 },
 ): Promise<RenderElement> {
   const el = $.ui.resolve(e) as PaneElements
-  const [nowRead, tracker, tokens, activity, files, agents, tasks, usage, forecast, gen, commands] =
+  const [nowRead, tracker, tokens, activity, files, agents, tasks, usage, forecast, gen, commands, watch] =
     await Promise.all([
       readNow($),
       readTracker($),
@@ -676,6 +441,7 @@ export async function renderPane(
       readForecast($),
       readGen($),
       readCommands($),
+      readWatch($),
     ])
   const now = nowRead > 0 ? nowRead : await $.clock.now()
   const props = e.props
@@ -697,6 +463,7 @@ export async function renderPane(
     forecast,
     gen,
     commands,
+    watch,
   }
   const wideColumns = WIDE_REQUEST_COLUMNS
   const compactColumns = opts.paneColumns
@@ -776,28 +543,28 @@ export const drawPane = (
   }
 
   const session = sessionCard(el, data, inner, inline)
-  const extras: Card[] = extraCards.map(card =>
-    isCardWithRows(card) ? card : { tree: card, rows: EXTRA_CARD_ROWS },
-  )
+  const outlook = outlookCard(el, data, inner)
   const footer = inline ? null : footerRow(el, data, inner, onToggle)
-  // Session, Team and Commands (an extra card) are always drawn, each at a
-  // fixed height for the run. The Team card shrinks only when the pane is too
-  // short for it; the other gen cards take the rows left (the model's agents
-  // widget is the Team card, never one more card).
+  const fixed: Card[] = []
+  const elastic: ElasticCard[] = []
+  for (const extra of extraCards) {
+    if (isElastic(extra)) elastic.push(extra)
+    else fixed.push(isCardWithRows(extra) ? extra : { tree: extra, rows: EXTRA_CARD_ROWS })
+  }
+  // Every other card comes first: Session, Outlook and the fixed extra cards
+  // always draw; the gen cards take the rows left after the elastic cards'
+  // smallest form (the Commands card's 3 lines); the elastic cards then grow
+  // into what the gen cards leave. Every height follows from the other cards,
+  // so it moves only when they do, never from tick to tick.
   const fixedRows =
-    session.rows + gap + extras.reduce((sum, c) => sum + c.rows + gap, 0) + (footer?.rows ?? 0)
-  // The model-written cards show when the next view comes; the Team card only
-  // while a row it shows has the model's text.
+    session.rows + outlook.rows + fixed.reduce((sum, c) => sum + c.rows + gap, 0) + (footer?.rows ?? 0)
+  const elasticMin = elastic.reduce((sum, c) => sum + c.minRows + gap, 0)
+  // The model-written cards show when the next view comes.
   const genEl: PaneElements = { ...el, refresh: { mark: refreshMark(data.gen, data.tracker, data.now), width: inner } }
-  const team = teamCardFor({ el, genEl }, teamRows(data, data.commands), inner, teamLines(data.agents), {
-    budget: frame.rows,
-    fixedRows,
-    gap,
-  })
   const widgets = data.gen.gen === null ? [] : dedupeWidgets(data.gen.gen, data.gen.isFinal)
   const shownGen = fitGenCards(genEl, widgets, inner, data.gen.isFinal, {
     budget: frame.rows,
-    fixedRows: fixedRows + team.rows + gap,
+    fixedRows: fixedRows + elasticMin,
     gap,
   })
   // A final view keeps its summary (the first card) even where it overflows.
@@ -805,52 +572,33 @@ export const drawPane = (
   if (!inline && data.gen.isFinal && shownGen.length === 0 && first !== undefined) {
     shownGen.push({ ...widgetCard(genEl, first, inner, true), w: first })
   }
-  // Each fact in one card: the Plan card's active step is the phase, and the
-  // cards' timers say when the next view comes. Same rows, so redrawn here.
-  const hasActiveStep = shownGen.some(c => c.w.type === 'checklist' && c.w.items.some(i => i.state === 'active'))
-  const sessionShown = hasActiveStep ? sessionCard(el, data, inner, inline, { hidePhase: true }) : session
-  const timerShown = shownGen.length > 0 || team.showsModel
-  const footerShown = inline ? null : footerRow(el, data, inner, onToggle, timerShown)
+  const free = frame.rows - fixedRows - elasticMin - shownGen.reduce((sum, c) => sum + c.rows + gap, 0)
+  const sizes = elasticRows(elastic, free)
+  const grown = elastic.map((c, i) => c.build(sizes[i] ?? c.minRows))
+  const footerShown = inline ? null : footerRow(el, data, inner, onToggle, shownGen.length > 0)
 
   return (
     <Box flexDirection="column" width={frame.columns} gap={gap}>
-      {sessionShown.tree}
-      {extras.map(c => c.tree)}
-      {team.tree}
+      {session.tree}
+      {outlook.tree}
+      {fixed.map(c => c.tree)}
+      {grown.map(c => c.tree)}
       {shownGen.map(c => c.tree)}
       {footerShown?.tree}
     </Box>
   )
 }
 
-/**
- * The Team card at its reserved `lines`, or fewer when the pane is too short
- * (at least its title and one line, with `+N more` when agents are hidden).
- * It is always drawn, even where its smallest form overflows.
- */
-const teamCardFor = (
-  els: { el: PaneElements; genEl: PaneElements },
-  team: TeamRows,
-  inner: number,
-  lines: number,
-  room: { budget: number; fixedRows: number; gap: number },
-): Card & { showsModel: boolean } => {
-  const { budget, fixedRows, gap } = room
-  const wantLines = Math.max(1, lines)
-  const minLines = Math.min(wantLines, 2)
-  const plan = layoutBudget({
-    budget,
-    fixedRows,
-    genRows: [{ rows: cardRows(wantLines) + gap, minRows: cardRows(minLines) + gap }],
-  })
-  const given = plan.rows[0] ?? cardRows(minLines) + gap
-  const shown = given - gap - 3
-  // Fewer lines than items: the last line is `+N more`.
-  const w = team.widget
-  const maxItems = w.items.length <= shown ? w.items.length : Math.max(1, shown - 1)
-  const showsModel = team.fromModel.slice(0, maxItems).some(Boolean)
+/** The rows each elastic card takes at `free` spare rows (they grow in order). */
+export const elasticRows = (cards: readonly Pick<ElasticCard, 'minRows' | 'maxRows'>[], free: number): number[] => {
+  let left = Math.max(0, free)
 
-  return { ...teamListCard(showsModel ? els.genEl : els.el, team, inner, maxItems, shown), showsModel }
+  return cards.map(c => {
+    const extra = clamp(left, 0, Math.max(0, c.maxRows - c.minRows))
+    left -= extra
+
+    return c.minRows + extra
+  })
 }
 
 /**
@@ -886,6 +634,9 @@ const fitGenCards = (
 
   return shown
 }
+
+const isElastic = (card: ExtraCard): card is ElasticCard =>
+  typeof card === 'object' && card !== null && 'build' in card && typeof (card as { build: unknown }).build === 'function'
 
 const isCardWithRows = (card: ExtraCard): card is { tree: RenderElement; rows: number } =>
   typeof card === 'object' &&
@@ -998,13 +749,12 @@ const textWidth = (text: string): number => Array.from(text).length
 export const elapsedMs = (tracker: TrackerState, now: number): number =>
   tracker.startedAt === null ? 0 : Math.max(0, (tracker.stoppedAt ?? now) - tracker.startedAt)
 
-const sessionCard = (
-  el: PaneElements,
-  data: PaneData,
-  inner: number,
-  inline: boolean,
-  opts: { hidePhase?: boolean } = {},
-): Card => {
+/**
+ * The Session card: the goal, the headline, elapsed time and cost, context,
+ * limits, tokens and files. The percent, the ETA and the phase are the
+ * Outlook card's.
+ */
+const sessionCard = (el: PaneElements, data: PaneData, inner: number, inline: boolean): Card => {
   const { Text } = el
   const { tracker, gen: genState, forecast, usage, tokens, files, now } = data
   const gen = genState.gen
@@ -1019,7 +769,7 @@ const sessionCard = (
   )
   rows += 1
   // The card is tight and keeps one height: the headline is always one line
-  // (blank when it says the goal again), the phase rides on the progress row.
+  // (blank when it says the goal again).
   if (!inline) {
     const headline = gen === null ? 'Waiting for the first progress view…' : gen.headline !== goal ? gen.headline : ''
     body.push(
@@ -1027,34 +777,11 @@ const sessionCard = (
     )
     rows += 1
   }
-  const percent = gen?.percent ?? forecast.taskPercent
-  const meterLabel = genState.isFinal ? 'done' : 'progress'
-  // The phase rides on the progress row unless another place says it: the
-  // Plan card's active step, the meter's own label (`done … Done`), the headline.
-  const rawPhase = gen?.phase ?? ''
-  const phaseKey = rawPhase.trim().toLowerCase()
-  const phase =
-    opts.hidePhase === true || phaseKey === meterLabel || (gen !== null && phaseKey === gen.headline.trim().toLowerCase())
-      ? ''
-      : rawPhase
-  body.push(meterRow(el, meterLabel, percent, phase, inner, 'claude'))
-  rows += 1
-
-  // elapsed · eta · cost
+  // elapsed · cost
   const elapsed = formatDuration(elapsedMs(tracker, now), 'clock')
-  const etaNow = etaView(data)
-  const eta = etaNow.text
-  const etaTag = etaNow.tag
   const cost = usage.costUsd === null ? '—' : formatUsd(usage.costUsd)
   body.push(
-    statRow(el, 'elapsed', [
-      <Text>{elapsed}</Text>,
-      <Text dimColor>{'  eta '}</Text>,
-      <Text color={etaNow.isOverdue ? 'warning' : undefined}>{eta ?? '—'}</Text>,
-      ...(eta !== null && etaTag !== '' ? [<Text dimColor>{` ${etaTag}`}</Text>] : []),
-      <Text dimColor>{'  cost '}</Text>,
-      <Text>{cost}</Text>,
-    ]),
+    statRow(el, 'elapsed', [<Text>{elapsed}</Text>, <Text dimColor>{'  cost '}</Text>, <Text>{cost}</Text>]),
   )
   rows += 1
 
@@ -1121,10 +848,154 @@ const sessionCard = (
   }
 }
 
+// ---------------------------------------------------------------- outlook
+
+export const OUTLOOK_TITLE = 'Outlook'
+
+/** The mark and theme color of each confidence level. */
+export const CONFIDENCE_LOOK: Record<ConfidenceLevel, { glyph: string; color: string }> = {
+  high: { glyph: '●', color: 'success' },
+  medium: { glyph: '◐', color: 'warning' },
+  low: { glyph: '○', color: 'error' },
+}
+
+/**
+ * The theme color of each bar look: the current phase in the accent, done
+ * phases in turn in the lighter accent and the accent (with a lighter glyph,
+ * `▓`), the hollow part and the separators in the border color.
+ */
+export const BAR_TONE_COLOR: Record<BarTone, string> = {
+  current: 'claude',
+  doneA: 'claudeShimmer',
+  doneB: 'claude',
+  hollow: 'inactive',
+  sep: 'inactive',
+}
+
+/** The mark and color of an attention line. */
+const ATTENTION_LOOK: Record<Attention['kind'], { glyph: string; color: string }> = {
+  alert: { glyph: '⚠', color: 'warning' },
+  risky: { glyph: '◆', color: 'error' },
+  decision: { glyph: '◆', color: 'suggestion' },
+}
+
+/** The attention lines the Outlook card shows for `data`. */
+export const outlookAttention = (data: PaneData): Attention[] => {
+  const { tracker, gen } = data
+  const watch = data.watch ?? initialWatch
+
+  return attentionLines({
+    now: data.now,
+    watch,
+    activity: data.activity,
+    commands: data.commands ?? [],
+    startedAt: tracker.startedAt,
+    running: tracker.running && !gen.isFinal,
+    decisions: gen.gen?.decisions ?? [],
+    decisionsAt: gen.genAt,
+  })
+}
+
+/**
+ * The Outlook card, always drawn between Session and Commands:
+ * - the title line: `Outlook` and the model's confidence on the right
+ *   (`confidence ● high · tests pass`), `confidence —` before it says;
+ * - one bar for the whole task, split into its phases by their time and
+ *   filled by the percent, with `58% · ETA ~4m` at its end;
+ * - the phases' names and times under the bar (the current one `name ▸`);
+ * - the attention lines, only when there are some (at most 4): alerts
+ *   (`⚠`), risky actions (`◆`, red) and the model's decisions (`◆`).
+ */
+const outlookCard = (el: PaneElements, data: PaneData, inner: number): Card => {
+  const { Box, Text } = el
+  const { gen: genState, tracker, forecast, now } = data
+  const gen = genState.gen
+
+  // Title line: the confidence, its reason cut first.
+  const conf = gen?.confidence ?? null
+  const look = conf === null ? null : CONFIDENCE_LOOK[conf.level]
+  const head = conf === null ? 'confidence —' : `confidence ${look?.glyph ?? ''} ${conf.level}`
+  const reasonRoom = inner - textWidth(OUTLOOK_TITLE) - 2 - textWidth(head) - 3
+  const reason = conf === null || conf.reason === '' || reasonRoom < 4 ? '' : truncate(conf.reason, reasonRoom)
+  const title = (
+    <Box flexDirection="row" justifyContent="space-between">
+      <Text weight="bold" color="claude">
+        {OUTLOOK_TITLE}
+      </Text>
+      {conf === null || look === null ? (
+        <Text dimColor>{head}</Text>
+      ) : (
+        <Text wrap="truncate-end">
+          <Text dimColor>{'confidence '}</Text>
+          <Text color={look.color}>{`${look.glyph} ${conf.level}`}</Text>
+          {reason !== '' && <Text dimColor>{` · ${reason}`}</Text>}
+        </Text>
+      )}
+    </Box>
+  )
+
+  // The bar: the whole task, by phase, filled by the percent.
+  const percent = gen?.percent ?? forecast.taskPercent
+  const eta = etaView(data)
+  // No percent yet reads 0%: the bar is empty.
+  const percentText = formatPercent(percent ?? 0)
+  const etaText = genState.isFinal ? '' : ` · ETA ${eta.text ?? '—'}`
+  const barWidth = Math.max(8, inner - 2 - 2 - textWidth(percentText) - textWidth(etaText))
+  const { spans, totalMs } = phaseSpans({
+    log: genState.phaseLog,
+    startedAt: tracker.startedAt,
+    end: tracker.stoppedAt ?? now,
+    etaMs: eta.leftMs,
+    percent,
+    isFinal: genState.isFinal,
+  })
+  const runs = barRuns(spans, totalMs, percent, barWidth)
+  const barLine = (
+    <Text wrap="truncate-end">
+      <Text dimColor>▕</Text>
+      {runs.map(r => (
+        <Text color={BAR_TONE_COLOR[r.tone]}>{r.text}</Text>
+      ))}
+      <Text dimColor>▏</Text>
+      <Text>{`  ${percentText}`}</Text>
+      {etaText !== '' && <Text color={eta.isOverdue ? 'warning' : undefined} dimColor={!eta.isOverdue}>{etaText}</Text>}
+    </Text>
+  )
+  const labels = phaseLabels(spans, totalMs, barWidth, inner)
+  const labelLine = <Text dimColor wrap="truncate-end">{labels === '' ? ' ' : labels}</Text>
+
+  // The attention lines: only when there are some.
+  const attention = outlookAttention(data).map(a => {
+    const mark = ATTENTION_LOOK[a.kind]
+    const age = a.age === '' ? '' : ` · ${a.age}`
+    const room = Math.max(4, inner - 2 - textWidth(age))
+
+    return (
+      <Text wrap="truncate-end">
+        <Text color={mark.color}>{mark.glyph}</Text>
+        <Text>{` ${truncate(a.text, room)}`}</Text>
+        {age !== '' && <Text dimColor>{age}</Text>}
+      </Text>
+    )
+  })
+
+  return {
+    tree: (
+      <Box flexDirection="column" borderStyle="round" borderColor="inactive" paddingX={1}>
+        {title}
+        {barLine}
+        {labelLine}
+        {attention}
+      </Box>
+    ),
+    rows: cardRows(2 + attention.length),
+  }
+}
+
 // ---------------------------------------------------------------- gen widgets
 
 /**
- * A gen card. `maxItems` shrinks a list card (Team, checklist, timeline) to
+ * A gen card. `maxItems` shrinks a list card (checklist, timeline) to
  * that many items and a `+N more` line; other cards ignore it.
  */
 const widgetCard = (
@@ -1135,8 +1006,6 @@ const widgetCard = (
   maxItems = Number.POSITIVE_INFINITY,
 ): Card => {
   switch (w.type) {
-    case 'agents':
-      return genAgentsCard(el, w, inner, maxItems)
     case 'checklist':
       return checklistCard(el, w, inner, maxItems)
     case 'progress':
@@ -1154,11 +1023,10 @@ const widgetCard = (
 
 /** Items of a list card that can shrink (one line each); 0 for any other card. */
 const listItems = (w: Widget): number =>
-  w.type === 'agents' || w.type === 'checklist' || w.type === 'timeline' ? w.items.length : 0
+  w.type === 'checklist' || w.type === 'timeline' ? w.items.length : 0
 
 /**
- * The items a list card draws within `maxItems`, and its `+N more` line. The
- * Team card keeps its first items (the model puts the running ones first), a
+ * The items a list card draws within `maxItems`, and its `+N more` line. A
  * checklist keeps its active item in view, a timeline its newest items.
  */
 const fitItems = <T,>(
@@ -1172,78 +1040,6 @@ const fitItems = <T,>(
   const { Text } = el
 
   return { items: items.slice(start, end), more: [<Text dimColor>{`+${hidden} more`}</Text>] }
-}
-
-const genAgentsCard = (
-  el: PaneElements,
-  w: AgentsWidget,
-  inner: number,
-  maxItems: number,
-  minLines = 0,
-): Card => {
-  const { Text } = el
-  const fit = fitItems(el, w.items, maxItems, 0)
-  const body = fit.items.map(item => {
-    const g = genStatusGlyph(item.status)
-
-    return (
-      <Text wrap="truncate-end">
-        <Text color={g.color} dimColor={g.dim}>{g.glyph}</Text>
-        <Text>{` ${item.name}`}</Text>
-        {item.doing !== '' && <Text dimColor>{` — ${truncate(item.doing, inner)}`}</Text>}
-      </Text>
-    )
-  })
-
-  body.push(...fit.more)
-  // A reserved card keeps its height: blank lines fill what the agents leave.
-  while (body.length < minLines) body.push(<Text> </Text>)
-
-  return { tree: card(el, 'Team', body), rows: cardRows(body.length) }
-}
-
-/**
- * The Team card: one line per agent, `● name  task text` and its dim aside on
- * the right (`0:42 · 41k`); a done or failed agent's line is dim
- * (`✓ name  task  1m`). The task text takes the room the name and aside
- * leave and is cut with `…` at the edge (dropped under 3 columns); then the
- * name is cut. Blank lines fill a reserved card to `minLines`.
- */
-const teamListCard = (el: PaneElements, team: TeamRows, inner: number, maxItems: number, minLines = 0): Card => {
-  const { Text } = el
-  const fit = fitItems(el, team.widget.items, maxItems, 0)
-  const body = fit.items.map((item, i) => {
-    const g = genStatusGlyph(item.status)
-    const aside = team.asides[i] ?? ''
-    const over = item.status === 'done' || item.status === 'blocked'
-    // glyph + space, name and task, then 2 spaces and the aside.
-    const room = Math.max(1, inner - 2 - (aside === '' ? 0 : 2 + textWidth(aside)))
-    let name = item.name
-    let task = item.doing
-    if (textWidth(name) + (task === '' ? 0 : 2 + textWidth(task)) > room) {
-      const taskRoom = room - textWidth(name) - 2
-      if (task !== '' && taskRoom >= 3) task = truncate(task, taskRoom)
-      else {
-        task = ''
-        name = truncate(name, room)
-      }
-    }
-    const used = textWidth(name) + (task === '' ? 0 : 2 + textWidth(task))
-    const pad = aside === '' ? '' : ' '.repeat(Math.max(0, room - used) + 2)
-
-    return (
-      <Text wrap="truncate-end" dimColor={over}>
-        <Text color={g.color} dimColor={g.dim}>{g.glyph}</Text>
-        <Text>{` ${name}`}</Text>
-        {task !== '' && <Text dimColor>{`  ${task}`}</Text>}
-        {aside !== '' && <Text dimColor>{`${pad}${aside}`}</Text>}
-      </Text>
-    )
-  })
-  body.push(...fit.more)
-  while (body.length < minLines) body.push(<Text> </Text>)
-
-  return { tree: card(el, 'Team', body), rows: cardRows(body.length) }
 }
 
 const checklistCard = (el: PaneElements, w: ChecklistWidget, inner: number, maxItems: number): Card => {

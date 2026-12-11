@@ -19,7 +19,8 @@ const GOOD_REPLY = JSON.stringify({
   phase: 'Build',
   percent: 50,
   etaMinutes: 4,
-  confidence: 'med',
+  confidence: { level: 'medium', reason: 'halfway' },
+  decisions: [],
   widgets: [{ type: 'callout', tone: 'info', text: 'ok' }],
 })
 
@@ -28,7 +29,8 @@ const FINAL_REPLY = JSON.stringify({
   phase: 'Done',
   percent: 100,
   etaMinutes: null,
-  confidence: 'high',
+  confidence: { level: 'high', reason: 'all checks pass' },
+  decisions: [],
   widgets: [{ type: 'summary', done: ['x'], next: [], text: 'Shipped' }],
 })
 
@@ -122,7 +124,10 @@ test('pure helpers: options, cadence, model, section', () => {
   const o = readOptions({ cadenceSeconds: 5, paneColumns: 500, maxCommandRows: 0, model: 'gpt', trigger: 'x' })
   expect(o.cadenceSeconds).toBe(15)
   expect(o.paneColumns).toBe(120)
-  expect(o.maxCommandRows).toBe(1)
+  // The Commands card always has 3 lines; it grows to 10 by default, 20 at most.
+  expect(o.maxCommandRows).toBe(3)
+  expect(readOptions({}).maxCommandRows).toBe(10)
+  expect(readOptions({ maxCommandRows: 99 }).maxCommandRows).toBe(20)
   expect(o.model).toBe('sonnet')
   expect(o.trigger).toBe('tool')
   expect(o.progressHint).toBe(true)
